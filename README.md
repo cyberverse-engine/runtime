@@ -1,417 +1,369 @@
-# runtime
+# cyberverse runtime
 
-Cyberverse Engine frame runtime: hierarchical clocks, fixed-step and variable-step frame stages,
-render pacing, automatic frame-rate stabilization, frame statistics, and a reusable frame loop.
+`runtime` is the frame runtime of Cyberverse Engine. It owns clocks, fixed-step
+advancement, render pacing, frame statistics, the compile-time logic/record/
+submit pipeline, and the serial pipeline scheduler.
 
-`runtime` is a C++23 static library (`cyberverse::runtime::static_lib`). It owns no window,
-renderer, scene, or platform state: callers provide the real frame delta and implement the
-application hooks. The only external dependency is the C++ standard library. The umbrella header is
-`cyberverse/runtime.hpp`.
+The library depends on the C++ standard library and DiligentEngine. It does not
+own windows, input, scenes, or renderer resources; callers supply the Diligent
+immediate/deferred contexts and render targets.
 
-## Features
+## Dependencies
 
-- **Clock tree** — `clock_tree` / `clock_node` provide slash-separated, hierarchical clocks. A node
-  can be paused or time-scaled locally; the effective pause and scale include every ancestor. Each
-  node tracks its effective frame delta and accumulated total time. The tree supports validation,
-  global pause, reparent, deep clone, snapshots, and text/JSON debugging exports.
-- **Frame stages** — `frame_stage` moves update and render work out of the pipeline. A stage chooses
-  fixed-step or variable-step updates and runs on its own clock node. A game stage can freeze while a
-  UI stage keeps running.
-- **Independent stage priorities** — `frame_stage_options` gives each stage separate update and
-  render priorities. Lower values run first; ties keep registration order. `receive_update` and
-  `receive_render` can gate either action without removing the stage; `enabled`, `group`, and
-  per-stage fixed-step overrides are also available.
-- **Per-stage statistics** — the pipeline exposes a zero-allocation `stage_stats()` view with each
-  stage's id, group, update/render time, fixed steps, alpha, clock delta, and tick.
-- **Per-prelude statistics** — `prelude_stats()` exposes each prelude's name, order, and latest
-  execution time in registration order, without allocating on query.
-- **Frame lifecycle hooks** — the pipeline and each stage expose frame-begin, render-frame-begin and
-  render-frame-end hooks around the update/render phases.
-- **Frame preludes** — `frame_prelude` services run once at frame start, after poll and clock update
-  but before game update/render. Each receives the frame delta and the shared frame budget; multiple
-  libraries can register ordered preludes for resource upload/GPU checks and similar work.
-- **Per-stage fixed-step schedulers** — `frame_schedule::fixed_step_scheduler` owns an independent
-  accumulator and inherits the schedule's logic configuration live. Every fixed-step stage gets its
-  own scheduler, so different clock speeds or logic frequencies do not share catch-up state.
-  `frame_schedule::fixed_step_overrides` pins only selected fields; everything else follows later
-  `frame_schedule` changes.
-- **Deterministic pacing** — a `frame_clock` drives wait deadlines. `steady_frame_clock` is the
-  default; tests can inject a manual clock. `run()` keeps an absolute deadline, uses sleep-until, and
-  compensates small oversleeps by shortening the next wait.
-- **Render pacing** — a separate `target_render_hz` controls when the pipeline should wait before
-  presenting. `0` means unlimited. Logic and render rates are independent, so a 60 Hz simulation can
-  render at 30, 60, or 144 Hz.
-- **Automatic frame-rate stabilization** — when enabled, `frame_schedule` lowers the active render
-  rate after consistently missed frames and recovers towards the configured rate when there is CPU
-  headroom. The target never drops below `min_render_hz` or rises above the configured rate.
-- **Frame statistics** — `frame_stats` maintains EMAs for frame, prelude, logic, and render time,
-  derives FPS and per-phase budget utilization, exposes jitter and over-budget flags, and keeps a
-  fixed-size rolling window with min/max/percentile and budget-margin queries.
-- **Frame loop** — `frame_pipeline` owns the clock tree and stages and implements
-  tick/poll → frame lifecycle → prioritized stage updates → prioritized renders → present →
-  statistics. `step_frame(dt)` executes a frame deterministically; `run()` asks `tick_clock()` for
-  the real delta and performs pacing.
-- **Render-thread identification** — `is_this_render_thread()` reports a thread-local render role.
-  `step_frame()` marks the calling thread before any frame callback, so stages, presenters, and render
-  helpers can assert that they run on the render thread.
-- **Task queue primitives** — `task_queue<T>` has a mutex-free render-thread lane and a locked
-  any-thread lane. It prefers render work, supports concurrent external producers, and exposes an
-  RAII `pop_locker` whose `try_pop` overloads drain only the any-thread lane without re-locking.
-- **Frame budgets** — `frame_budget` is always bound to a `frame_clock`; it reports remaining/used
-  time and an absolute deadline, treats negative budgets as unlimited, and derives both
-  remaining-time slices and frame-aligned shares. Stage `on_update`/`on_render` receive the current
-  frame's budget; lifecycle hooks do not.
+- C++23 standard library.
+- DiligentEngine (Vulkan or Direct3D 12 backend). The runtime target links
+  `cyberverse::runtime::diligent`.
+- `Threads::Threads` for the default pacing-clock sleep.
 
-The parallel task graph, dependency scheduler, and worker pool are still future work; the task queue
-and budget are the reusable foundations. See the repository [roadmap](docs/roadmap.md) and the
-workspace [roadmap](../docs/roadmap.md).
-
-## Layout
-
-```text
-src/cyberverse/runtime.hpp                  Umbrella header
-src/cyberverse/runtime/clock_node.hpp       Hierarchical clock node
-src/cyberverse/runtime/clock_node.cpp       Pause/scale inheritance, delta, total time
-src/cyberverse/runtime/clock_tree.hpp       Path-based clock tree, snapshots, debug export
-src/cyberverse/runtime/clock_tree.cpp       Lookup/ensure/reparent/clone/update traversal
-src/cyberverse/runtime/frame_clock.hpp      Pacing clock interface and steady-clock adapter
-src/cyberverse/runtime/frame_clock.cpp      Steady-clock implementation
-src/cyberverse/runtime/frame_schedule.hpp   Pacing policy and per-stage scheduler
-src/cyberverse/runtime/frame_schedule.cpp   Pacing, adaptive rate, fixed-step accumulator
-src/cyberverse/runtime/frame_stage.hpp      Fixed-step or variable-step stage interface
-src/cyberverse/runtime/frame_stage.cpp      Stage base implementation
-src/cyberverse/runtime/frame_pipeline.hpp   Stage-driven frame loop, ids, prelude/stage stats, pacing
-src/cyberverse/runtime/frame_pipeline.cpp   Clock update, preludes, stage dispatch, quit, statistics
-src/cyberverse/runtime/frame_prelude.hpp    Budgeted frame-start service interface
-src/cyberverse/runtime/frame_stats.hpp      Frame/stage stats, rolling window, health flags
-src/cyberverse/runtime/frame_stats.cpp      Statistics implementation
-src/cyberverse/runtime/frame_budget.hpp     Frame and sub-task time budgets
-src/cyberverse/runtime/frame_budget.cpp     Budget implementation
-src/cyberverse/runtime/task_queue.hpp       Render-thread/any-thread task queue
-src/cyberverse/runtime/this_thread.hpp      Thread-local render-thread role
-src/cyberverse/runtime/this_thread.cpp      Render-thread role implementation
-```
-
-## Build
+Configure with a Diligent source tree when it is not already available:
 
 ```bash
-cmake -S . -B build
-cmake --build build
-```
-
-Tests and benchmarks are enabled by default and fetch Catch2 v3.5.2 and Google Benchmark v1.9.5 at
-configure time. Disable them with `-DCYBERVERSE_RUNTIME_BUILD_TESTS=OFF` and
-`-DCYBERVERSE_RUNTIME_BUILD_BENCHMARKS=OFF`.
-
-### Test
-
-Tests must be built and run outside the repository:
-
-```bash
-cmake -S . -B /tmp/cyberverse-runtime-test
+cmake -S . -B /tmp/cyberverse-runtime-test \
+  -DCYBERVERSE_DILIGENT_DIR=/path/to/DiligentEngine
 cmake --build /tmp/cyberverse-runtime-test
 ctest --test-dir /tmp/cyberverse-runtime-test --output-on-failure
 ```
 
-`test/` builds `cyberverse_runtime_tests` (Catch2, discovered by CTest). It covers clock inheritance,
-lifetime, path validation, global pause, reparent/clone, snapshots/export, per-stage accumulator
-independence, fixed/variable stage dispatch, priority ordering, receive flags, stage ids/options/
-groups/reentrancy, per-stage fixed frequencies, per-stage statistics, lifecycle hooks, quit paths,
-pacing deadlines and oversleep compensation, adaptive rate changes, EMA smoothing, rolling windows,
-min/max/percentiles, jitter/over-budget detection, frame-budget sub/share/deadline semantics and
-callback injection, frame preludes (order, budget, timing, quit, mutation, exceptions), per-prelude
-timing, render-thread queue
-priority, RAII pop_locker draining, move-only tasks, and concurrent external producers. Tests are
-deterministic: no sleeps and no wall-clock assertions.
+Tests are built under `/tmp`. They use a fake recorder/presenter/fence pool and do not create a GPU
+device. Every test source defines `CYBERVERSE_TEST_ONLY` before its first `#include`;
+the macro exposes test-only constructors and is never defined in production builds.
 
-### Benchmark
+## Pipeline architecture
 
-```bash
-/tmp/cyberverse-runtime-test/benchmark/cyberverse_runtime_benchmarks
+The old virtual `frame_pipeline` / `frame_stage` API is gone. The frame is split
+into compile-time components:
+
+```text
+logic_pipeline  -> snapshot<payload>  -> std::tuple<snapshot<payload>...>
+record_pipeline -> recorded_pass     -> submit_runner
+pipeline_scheduler<pipeline_schedule_policy::serial, PipelineBundle> orchestrates the whole frame
 ```
 
-`benchmark/` builds `cyberverse_runtime_benchmarks` (Google Benchmark). It measures per-stage
-scheduler steps, clock tree updates/queries, throttle decisions, adaptive observations, statistics
-recording/queries/percentiles, stage-stat queries, full pipeline frames with one or many prioritized
-stages, per-stage fixed frequencies, and stages filtered by `receive_update` / `receive_render`.
+### Serial frame order
 
-### Presets
+```text
+submit_runner.release_pending()
+poll
+clocks.update(frame_delta)
+Bundle::on_frame_prelude(frame_delta, budget)   // barrier prelude
+all logic_pipeline::prepare()                 // optional pre-logic sync
+all logic_pipeline::run()                     // reads clock delta
+Bundle::make_frame_context(frame_index, frame_delta, budget)
+all record_pipeline::record(...)
+submit_runner.submit(...) for each recorded pass
+submit_runner.present()                       // once per frame
+frame_stats.record_frame(...)
+schedule.observe(stats)
+```
 
-`cmake --preset debug` and `cmake --preset release` write to `build/` and `build-release/`. Tests
-should still be configured under `/tmp`.
+### Input
 
-## Example
+`runtime` does not define an input type, and `logic_pipeline::run()` does not
+take an input argument. Input belongs to the application because `runtime` has
+no dependency on `platform/`:
+
+1. `poll()` is the single input-capture phase. The application polls the
+   platform once and updates its own raw input state.
+2. `on_frame_prelude()` is the freeze/routing barrier. It runs on the scheduler
+   thread after `poll()` and `clocks.update()`, and before any logic or record
+   phase. It should finish UI/game routing and make input immutable.
+3. `logic_pipeline::prepare()` is the optional per-pipeline pre-logic sync
+   point. A stage bundle may implement `void prepare()` to drain its own queue or
+   refresh frame-local input. The scheduler calls every pipeline's `prepare()`
+   serially on the scheduler thread before any pipeline/stage runs. It is not a
+   worker hook.
+4. Logic stages hold a `const` reference/view of the application input (usually
+   injected into the stage bundle). They must not poll the platform, mutate the
+   input, or share mutable "consumed" flags.
+
+Choose one input ownership model: use `on_frame_prelude()` for a shared global
+queue and fan-out, or per-pipeline `prepare()` for each pipeline's own queue.
+Do not consume the same SPSC queue in both places.
+
+For parallel modes, `poll`, `on_frame_prelude`, and `prepare` remain serial
+barriers. Every
+logic worker reads the same immutable input snapshot. `pressed`/`released`,
+text, and wheel are frame-level edge data: consume them once per frame (for
+example through an action queue), not once per fixed step. `down` state and
+pointer position are continuous and may be read by every fixed step.
+
+UI input is a special case: the current `ui::host` feeds ImGui from platform
+input during its record pass, and `wants_mouse()`/`wants_keyboard()` describe the
+previous completed frame. Therefore UI capture used to mask game input has one
+frame of latency unless the application adds an explicit focus/capture rule in
+`on_frame_prelude`. A future UI record stage should consume the frozen input
+snapshot instead of reading platform input directly.
+
+Only `pipeline_schedule_policy::serial` is implemented. Its scheduler specialization lives
+in `impl/pipeline_scheduler_serial_impl.hpp`; the three concurrent modes have
+placeholder specializations in their own headers and fail with a clear
+`static_assert` when instantiated. Shared concepts and derived types live in
+`impl/pipeline_scheduler_common.hpp`.
+
+## Core types
+
+### Clocks and schedule
+
+- `clock_node` / `clock_tree`: hierarchical pause and time scale. Update the
+  tree once per frame; `logic_pipeline` reads its bound clock node's delta.
+- `frame_schedule`: render pacing and fixed-step configuration.
+- `frame_schedule::fixed_step_scheduler`: one fixed-step accumulator per logic
+  pipeline.
+- `frame_budget`: caller-supplied time budget; preludes receive it.
+- `frame_stats`: frame/prelude/logic/record-submit-present EMAs, FPS, budget
+  utilization, jitter, over-budget flags, and a fixed rolling window.
+
+`record_submit_present_time` in `frame_stats` is the aggregate of record, submit,
+and present time. `last_fence_pool_expansions()` /
+`total_fence_pool_expansions()` expose dynamic fence-pool growth when no free
+fence was available.
+
+### Logic pipeline
+
+`logic_stage<Derived, Payload, FixedStep>` is a CRTP helper:
 
 ```cpp
-#include <chrono>
-#include <memory>
-#include <utility>
-
-#include "cyberverse/runtime.hpp"
-
-using namespace cyberverse::runtime;
-
-class game_stage final : public frame_stage {
+class movement final : public logic_stage<movement, game_payload, true> {
 public:
-  game_stage() : frame_stage(true) {} // fixed-step updates
-
-  void on_update(double dt, uint64_t tick, const frame_budget& budget) override {
-    (void)dt;     // Always the fixed logic step.
-    (void)tick;   // Stage-local tick, starting at 0.
-    (void)budget; // Optional: stop optional work when the frame budget is exhausted.
-  }
-
-  void on_render(double dt, double alpha, const frame_budget& budget) override {
-    (void)dt;     // Effective game-clock delta for this frame.
-    (void)alpha;  // Interpolate between the previous and next logic state.
-    (void)budget; // Optional: skip optional passes when out of time.
+  void update_impl(double dt) {
+    position += velocity * dt;
   }
 };
 
-class ui_stage final : public frame_stage {
+class ui_logic final : public logic_stage<ui_logic, ui_payload, false> {
 public:
-  ui_stage() : frame_stage(false) {} // variable-step updates
-
-  void on_update(double dt, uint64_t tick, const frame_budget& budget) override {
-    (void)dt;     // Effective UI-clock delta; can keep running while the game is paused.
-    (void)tick;   // Stage-local update counter.
-    (void)budget;
-  }
-
-  void on_render(double dt, double alpha, const frame_budget& budget) override {
-    (void)dt;
-    (void)alpha; // Always 1.0 for variable-step stages.
-    (void)budget;
+  void update_impl(double dt) {
+    // variable-step work
   }
 };
-
-class game_loop final : public frame_pipeline {
-public:
-  explicit game_loop(std::shared_ptr<clock_tree> clocks)
-      : frame_pipeline(frame_schedule{}, std::move(clocks)) {}
-
-  double tick_clock() noexcept override {
-    const auto now = std::chrono::steady_clock::now();
-    const double delta = std::chrono::duration<double>(now - last_).count();
-    last_ = now;
-    return delta;
-  }
-
-  void on_poll() noexcept override {
-    // Poll the platform window/input for this frame.
-  }
-
-  void on_present() noexcept override {
-    // Present the rendered frame.
-  }
-
-  bool should_quit_requested() noexcept override {
-    return false; // Forward the window close state here.
-  }
-
-private:
-  std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
-};
-
-int main() {
-  auto clocks = std::make_shared<clock_tree>();
-  game_loop loop(clocks);
-
-  frame_stage_options game_options;
-  game_options.update_order = 0;
-  game_options.render_order = 10;
-
-  frame_stage_options ui_options;
-  ui_options.update_order = 10;
-  ui_options.render_order = 0;
-  ui_options.receive_update = true;
-  ui_options.receive_render = true;
-
-  loop.add_stage("game",
-                 std::make_unique<game_stage>(),
-                 clocks->ensure("game"),
-                 game_options);
-  loop.add_stage("ui",
-                 std::make_unique<ui_stage>(),
-                 clocks->ensure("ui"),
-                 ui_options);
-
-  // The game clock can be paused independently of the UI clock.
-  clocks->ensure("game")->set_paused(true);
-
-  loop.run();
-}
 ```
 
-For a custom loop, create one scheduler per fixed-step stage:
+A stage bundle declares its payload, compile-time stage groups, and both visitor
+hooks required by `LogicStageBundle`:
 
 ```cpp
-frame_schedule schedule;
-auto scheduler = schedule.new_fixed_step_scheduler();
+struct game_logic {
+  using payload_type = game_payload;
 
-// Optional: pin only the logic frequency; the other limits keep inheriting.
-frame_schedule::fixed_step_overrides fast;
-fast.target_logic_hz = 120.0;
-auto fast_scheduler = schedule.new_fixed_step_scheduler(fast);
+  std::size_t fixed_step_stage_size() const noexcept { return 1; }
+  std::size_t variable_step_stage_size() const noexcept { return 0; }
 
-schedule.max_frame_time(0.1); // both schedulers inherit the new clamp
-schedule.target_logic_hz(30.0); // scheduler follows; fast_scheduler stays at 120 Hz
+  template <typename Visitor>
+  void for_each_fixed_step_stages(Visitor&& visitor) { visitor(movement); }
 
-const step_result step = scheduler.step(stage_clock_delta);
-for (int i = 0; i < step.logic_steps; ++i) {
-  update(scheduler.logic_step());
-}
-render(step.alpha);
+  template <typename Visitor>
+  void for_each_variable_step_stages(Visitor&&) {}
+
+  game_payload extract() { return { position }; }
+
+  movement movement;
+};
 ```
 
-## Semantics
+`logic_pipeline<game_logic>` owns a clock node, a `frame_schedule`, and one
+fixed-step scheduler. `run()` reads the already-updated clock delta, applies
+`0..N` fixed steps, one variable step, then calls `extract()` exactly once and
+returns `snapshot<game_payload>`. The snapshot's `logic_meta` contains
+`logic_tick`, `logic_delta`, `alpha`, `clock_time`, and `dropped_backlog`;
+`logic_perf_stats` times all logic work including `extract()`. The scheduler,
+not the logic pipeline, owns the frame index and frame delta.
 
-- Time is in seconds. Fixed logic steps are always `1 / target_logic_hz`; invalid schedule
-  configuration values are normalized to the documented defaults.
-- `clock_node::update(real_delta)` treats negative and non-finite deltas as zero. The effective delta
-  is zero when the node or an ancestor is paused, otherwise `real_delta * effective_time_scale()`.
-  Local time scales are clamped to `[0, 100]`; NaN falls back to 1. The effective scale is the
-  product of the ancestor chain. `total_time()` accumulates effective deltas.
-- `clock_tree` paths are slash-separated (`"game"`, `"game/ui"`, `"/game/ui"`). Empty segments are
-  ignored; `""` and `"/"` refer to the root. `.` and `..` segments are rejected. The root is named
-  `"root"` and cannot be erased. Erasing or clearing a node detaches it, so an external shared
-  pointer remains a valid parentless clock. `reparent`/`clone` reject cycles, `set_paused` pauses
-  the whole tree, and `snapshot`/`to_text`/`to_json` provide read-only debug output.
-- Time-scale curves and per-node pause/scale callbacks are intentionally deferred. Callers can
-  animate `set_time_scale` each frame; `total_time()` remains continuous because it integrates the
-  effective delta and a scale change never resets it. Paused stages still render with a frozen/zero
-  clock delta unless the stage is disabled or `receive_render` is false.
-- `frame_schedule` owns render pacing and is a factory for `fixed_step_scheduler`. A scheduler
-  inherits the normalized logic configuration live and owns its own accumulator; schedulers never
-  share catch-up state. `target_logic_hz`, `max_frame_time`, `max_logic_steps_per_frame`, and
-  `set_config` change what inheriting schedulers use on their next step without resetting their
-  accumulators. `fixed_step_overrides` pins only engaged fields, so a scheduler with a 120 Hz
-  override still inherits later `max_frame_time` or catch-up-limit changes. The schedule must outlive
-  schedulers created from it. `step()` treats negative/non-finite deltas as zero, clamps to
-  `max_frame_time`, and drops excess whole steps when more than `max_logic_steps_per_frame` are
-  pending.
-- Fixed-step stages receive zero or more `on_update(logic_step, stage_tick, budget)` calls and
-  exactly one `on_render(clock_delta, alpha, budget)` call per frame. `alpha` is the scheduler's
-  interpolation fraction in `[0, 1)`. The pipeline still executes every fixed step the scheduler
-  returns even when the budget is exhausted.
-- Variable-step stages receive exactly one `on_update(clock_delta, stage_tick, budget)` and one
-  `on_render(clock_delta, 1.0, budget)` call per frame. They do not allocate or consume a fixed-step
-  accumulator.
-- Only `on_update`, `on_render`, and frame preludes receive a budget. Lifecycle hooks, `on_poll`, and
-  `on_present` remain budget-free; the budget is advisory and never causes the pipeline to skip
-  preludes, fixed logic, or present. Stage callbacks and preludes may call
-  `budget.sub`/`budget.share`; the budget reference is valid only during the callback.
-- Register preludes with `add_prelude(name, std::move(prelude), order)`. Lower orders run first; ties
-  keep registration order. `erase_prelude`, `clear_preludes`, `prelude_count`, and `has_prelude` are
-  frame-boundary operations; add/erase during a frame return
-  `std::errc::operation_in_progress` and `clear_preludes` is a no-op. A prelude that requests quit
-  skips the rest of the frame; exceptions propagate out of `step_frame` and no statistics are
-  recorded for that frame.
-  ```cpp
-  class upload_prelude final : public frame_prelude {
-  public:
-    void on_frame_start(double dt, const frame_budget& budget) override {
-      (void)dt;
-      if (!budget.has_remaining()) {
-        return; // Leave optional uploads for the next frame.
-      }
-      // Detect completed uploads and issue GPU work here.
-    }
-  };
+### Snapshot tuple
 
-  pipeline.add_prelude("uploads", std::make_unique<upload_prelude>(), 0);
-  ```
-- `frame_stage_options` controls dispatch. Update phases run in ascending `update_order`; render
-  phases run in ascending `render_order`. Equal priorities keep registration order. `receive_update`
-  skips the stage's `on_update` and its fixed-step accumulator; `receive_render` skips only
-  `on_render`. `enabled == false` skips every callback. `group` supports bulk enable/disable.
-  `target_logic_hz`, `max_frame_time`, and `max_logic_steps_per_frame` provide per-stage fixed-step
-  overrides; non-positive values inherit the pipeline schedule live. A null clock uses the pipeline
-  root clock.
-- The pipeline assigns each stage a stable id (never reused) and exposes `set_stage_options`,
-  `set_stage_enabled`, `set_group_enabled`, and `stage_options`. Stage mutations are rejected with
-  `std::errc::operation_in_progress` from inside a frame.
-- Frame order is: poll → clock-tree update → frame preludes (order) → pipeline `on_frame_begin` →
-  stage `on_frame_begin` (update order) → stage updates (update order) → pipeline
-  `on_render_frame_begin` → stage `on_render_frame_begin` (render order) → stage renders (render
-  order) → stage `on_render_frame_end` (render order) → pipeline `on_render_frame_end` → present →
-  statistics.
-  Lifecycle hooks run for every enabled stage, including stages whose receive flag is false.
-- Stage tick counters are stage-local; `frame_pipeline::tick_count()` is the total number of stage
-  update calls that actually executed. `stage_stats()` is a zero-allocation, registration-ordered
-  view of each stage's id, group, update/render time, fixed steps, alpha, clock delta, and tick.
-  `prelude_stats()` is the same kind of view for preludes: name, order, and latest execution time.
-  Prelude name views are invalidated by prelude add/erase/clear, and registration changes reset the
-  recorded prelude times.
-- `target_render_hz == 0` (or a negative/NaN value assigned through the setter) means unlimited:
-  `target_frame_time()` is zero and `should_throttle()` always returns false.
-- Automatic stabilization is evaluated every `auto_adjust_interval` frames through
-  `frame_schedule::observe`. It lowers the active rate by 10% when `frame_stats::is_over_budget()` is
-  true, and raises it by 10% when the frame is not jittering and logic/render utilization is below
-  70%. The active rate is bounded by `[min_render_hz, target_render_hz]`.
-- `frame_stats` initializes its EMAs from the first sample and does not raise jitter or over-budget
-  flags for that first frame. It keeps a fixed rolling window with `min_frame_time`,
-  `max_frame_time`, `percentile`, and `budget_margin`; queries use stack storage and do no heap
-  allocation. The pipeline records aggregate prelude/logic/render time and total fixed steps;
-  `smoothed_prelude_time()` and `prelude_utilization()` expose the prelude portion.
-- `frame_pipeline::run()` calls `tick_clock()` once per iteration for the frame delta and uses the
-  injected `frame_clock` only for wait deadlines. `steady_frame_clock` is the default; `run()` keeps
-  an absolute deadline, calls `on_throttle_wait`, and lets small oversleeps shorten the next wait.
-  A stall longer than one frame resynchronizes the deadline. `step_frame(dt)` never uses the pacing
-  clock, never sleeps, and never throttles; it passes `frame_budget::unlimited()` to preludes and
-  update/render. `step_frame(dt, budget)` accepts an explicit budget for deterministic tests or custom
-  loops.
-- A quit requested during `on_poll` skips the clock update, lifecycle hooks, stages, and present. A
-  quit during a frame-begin hook or stage update skips the remaining updates, all rendering, and
-  present for that frame. A quit during the render phase stops the remaining renders, still runs the
-  render-frame-end hooks, and still presents and records statistics. A quit during `on_present` is
-  observed after presentation.
-- `on_throttle_wait(seconds)` defaults to waiting on the pacing clock with a sleep-until deadline.
-  Override it to inject a synthetic wait; tests typically advance a manual `frame_clock` instead of
-  sleeping.
-- `step_frame` marks the calling thread as a render thread before `on_poll`. The flag is thread-local,
-  starts false, is not tied to a specific pipeline, and stays true for the rest of the thread's
-  lifetime. `is_this_render_thread()` reads it; there is no unset operation. `run()` gets the same
-  marking through its calls to `step_frame`.
-- `frame_budget(seconds, clock)` starts counting on the supplied `frame_clock` at construction.
-  There is no public default constructor: callers must choose the frame's time source, and the clock
-  must outlive the budget and its sub-budgets. `frame_budget::unlimited()` creates an explicit
-  clock-free unlimited budget; its used time is zero, its deadline is positive infinity, and
-  `sub()`/`share()` stay clock-free and unlimited. `remaining_seconds()` never goes below zero,
-  `used_seconds()` never goes below zero, and `has_remaining()` is `used < budget`. A negative or
-  non-finite budget is unlimited: `has_remaining()` stays true, `remaining_seconds()` returns
-  `std::numeric_limits<double>::max()`, and `is_unlimited()` is true. `deadline_seconds()` returns
-  `start + budget`, or positive infinity when unlimited. `sub(ratio)` starts a child budget covering
-  `ratio` of the current remainder; `share(ratio)` uses `ratio` of the parent's total budget and
-  shares its start, so sibling shares remain frame-aligned. Ratios are clamped to `[0, 1]`, and the
-  parent keeps counting independently. `run()` creates a finite budget from the current target frame
-  time and pacing clock after the throttle wait; an unlimited schedule uses `frame_budget::unlimited()`.
-- `task_queue<T>` pushes to the render-thread lane without a mutex when the caller is the render
-  thread, and to the mutex-protected any-thread lane otherwise. Pops prefer the render lane; the
-  render thread may then pop one any-thread task with `try_pop`, or hold the any-thread lock in a
-  `pop_locker` and drain without re-locking:
-  ```cpp
-  auto locker = queue.pop_locker();
-  while (const std::optional<T> task = locker.try_pop()) {
-    consume(*task);
+The scheduler holds logic outputs in a plain
+`std::tuple<snapshot<Payloads>...>`; there is no wrapper type. Payload types must
+be unique. A record stage looks up its snapshot by type:
+
+```cpp
+const snapshot<game_payload>& snap = std::get<snapshot<game_payload>>(snapshots);
+```
+
+`std::get` returns the full `snapshot<T>`, including metadata. The tuple is a
+scheduler implementation detail; runtime does not expose a collection type.
+
+### Record pipeline
+
+`record_stage<Derived, Payload, Context>` is a CRTP helper. The default context
+is a Diligent deferred `IDeviceContext`:
+
+```cpp
+class world_record final
+    : public record_stage<world_record, game_payload> {
+public:
+  void record_impl(const snapshot<game_payload>& snap,
+                   const record_context& context,
+                   Diligent::IDeviceContext& ddc) {
+    // Encode draw commands using snap.payload, context.frame targets/viewport,
+    // context.completion token, and ddc.
   }
-  // bool overload: if (locker.try_pop(task)) { ... }
-  ```
-  The locker holds the mutex until it is destroyed. Its `try_pop` overloads only touch the
-  any-thread lane, so the locked lane cannot be starved by new render work. Do not call the queue-level
-  `try_pop` while the locker is alive. Non-render threads only observe the any-thread lane. The queue
-  assumes exactly one active render thread and a movable, move-assignable `T`.
+};
 
-## Thread safety
+struct world_record_bundle {
+  using payload_type = game_payload;
+  std::size_t stage_size() const noexcept { return 1; }
 
-`frame_pipeline::request_quit()` and `should_quit()` are safe to call from any thread; the quit flag
-is atomic. Every other operation — including the application hooks, clock tree, pacing clock, stages,
-`step_frame`, `run`, the schedule, and the statistics collector — must run on the loop thread.
-`is_this_render_thread()` is safe to call from any thread because each thread sees only its own
-thread-local flag. `task_queue` is the only component that accepts concurrent pushes: its render lane
-is single-threaded, its any-thread lane is mutex-protected, and a pop_locker must be drained by the thread
-that owns it. `frame_budget` is a value object and is not synchronized; its `frame_clock` is shared.
-The runtime does not start a render thread or a worker pool.
+  template <typename Visitor>
+  void for_each_stages(Visitor&& visitor) { visitor(world); }
 
-See [AGENTS.md](AGENTS.md) for architecture and contribution rules. The detailed roadmap is in
-[docs/roadmap.md](docs/roadmap.md); the workspace roadmap is in [../docs/roadmap.md](../docs/roadmap.md).
+  world_record world;
+};
+```
+
+A record bundle must provide `stage_size()` and `for_each_stages()`, as
+required by `RecordStageBundle`. `record_pipeline<Stages, Recorder, Backend>` calls `begin_record`, every stage,
+then `finish_record`, and returns a `recorded_pass` or `std::errc::io_error`.
+`Recorder` supplies command recording; `Backend` supplies the immediate-context
+id type and command execution. A pass is one command list, not a
+complete frame: 3D and UI may each produce a pass. Every stage receives the pass's `fence_token` through
+`record_context::completion` and a pass-scoped resource set. Save the token if a
+later stage needs to query it. A record stage that binds a GPU resource calls
+`context.retain(owner)` so the resource stays alive until the pass fence
+completes:
+
+```cpp
+context.retain(std::make_shared<texture_data_ref>(texture_ref));
+```
+
+### Submit runner
+
+`submit_runner<Recorder, Presenter, Backend, FencePool>` executes recorded
+command lists through the immediate context and presents once. The default
+recorder is `diligent_recorder`, the default presenter is `diligent_presenter`,
+the default backend is `diligent_frame_backend`, and the default fence pool is
+`diligent_fence_pool`. The fence pool is mandatory: the device constructor
+creates it, and test constructors reject `nullptr` with `std::invalid_argument`:
+
+- `CommandRecorder` supplies command recording; `FrameBackend` supplies the
+  immediate context, swap chain, immediate-context id, and execution.
+- `Diligent::RefCntAutoPtr<Diligent::ICommandList>` command lists.
+- `IDeviceContext::ExecuteCommandLists`.
+- `diligent_presenter` calls `ISwapChain::Present`.
+- `diligent_frame_backend` executes a recorded command list on the immediate
+  context.
+- `FencePool` is a compile-time concept; `diligent_fence_pool` is the default
+  policy. There is no virtual fence-pool base.
+- `release_pending()` polls the fence pool and releases only command lists whose
+  pass is complete or safely cancelled; pending/failed passes are retained.
+- `pending_pass_count()` exposes retained work; `wait_idle()` blocks for it and
+  is also called by the `submit_runner` destructor.
+
+A custom `Presenter` can route presentation through a render device; render-core
+uses this to keep `render_device::present()` as the single presentation path.
+Command-list release is not a fixed one-frame delay: it waits for the pass fence.
+The fence tracks command execution, not present completion.
+
+### Fence completion
+
+Production `submit_runner` constructors take `Diligent::IRenderDevice&` and create
+and own a `diligent_fence_pool`. They are the only constructors available without
+`CYBERVERSE_TEST_ONLY`.
+
+Test-only non-device constructors take an owned `std::unique_ptr<FencePool>`
+explicitly; `nullptr` throws `std::invalid_argument`. They are compiled only when
+`CYBERVERSE_TEST_ONLY` is defined. Successful construction always leaves a valid
+fence pool.
+
+`diligent_fence_pool` creates general Diligent fences and grows its pool when no
+fence is free; `fence_pool_expansions` is reported in `frame_stats`.
+
+- `fence_token` is a shared handle; copies observe submit/completion updates.
+- `fence_token::has_state()` reports whether the handle owns shared state;
+  `is_complete()` is the non-blocking completion query.
+- A record stage receives the current pass token and resource set in
+  `record_context`.
+- `record_context::retain(shared_ptr)` keeps a GPU resource alive until the pass
+  command fence completes. Render-core record stages use this for
+  `texture_data_ref` / `buffer_data_ref`.
+- `submit_runner::submit` assigns a monotonic value and signals the fence after
+  executing the command list.
+- `release_pending()` polls all in-flight fences and advances the watermark.
+- A token is complete when its value is at or below the watermark.
+- A fence tracks command execution, not present/swap-chain completion.
+- The watermark is updated at frame start, so querying a freshly submitted token
+  may see one frame of latency.
+- A failed pass is retained until `wait_idle()` because its command list may
+  already have executed even though the fence signal failed.
+- `ISwapChain::Present` has no public present fence. `render_device::resize()`
+  waits for GPU idle before touching the swap chain; runtime does not synthesize
+  a present fence.
+
+### Pipeline scheduler
+
+`pipeline_scheduler<pipeline_schedule_policy SchedulePolicy, PipelineBundle>` is the only frame entry. The `Bundle`
+parameter is a `PipelineBundle`: it supplies all pipeline state and hooks, while
+`SchedulePolicy` is the only scheduling choice.
+
+```cpp
+struct app_bundle {
+  using recorder_type = runtime::diligent_recorder;
+  using frame_backend_type = runtime::diligent_frame_backend;
+  using logic_pipeline_types = std::tuple<runtime::logic_pipeline<game_logic>>;
+  using record_pipeline_types = std::tuple<
+      runtime::record_pipeline<world_record_bundle, recorder_type, frame_backend_type>>;
+  using submit_runner_type =
+      runtime::submit_runner<recorder_type, runtime::diligent_presenter, frame_backend_type>;
+
+  runtime::clock_tree clock_tree_instance;
+  runtime::frame_schedule schedule_instance;
+  runtime::steady_frame_clock pacing;
+  Diligent::IRenderDevice& device;
+  Diligent::RefCntAutoPtr<Diligent::IDeviceContext> deferred;
+  Diligent::IDeviceContext& immediate;
+  Diligent::ISwapChain& swap_chain;
+  submit_runner_type submit{ device, immediate, swap_chain };
+  logic_pipeline_types logic{ clock_tree_instance.ensure("game") };
+  record_pipeline_types record;
+
+  // Required accessors:
+  auto& logic_pipelines() noexcept { return logic; }
+  auto& record_pipelines() noexcept { return record; }
+  auto& deferred_context() noexcept { return *deferred; }
+  frame_backend_type::immediate_context_id_type immediate_context_id() const noexcept { return 0; }
+  auto& submit_runner() noexcept { return submit; }
+  runtime::frame_context make_frame_context(std::uint64_t frame,
+                                            double frame_delta,
+                                            runtime::frame_budget budget);
+  runtime::clock_tree& clocks() noexcept { return clock_tree_instance; }
+  runtime::frame_schedule& schedule() noexcept { return schedule_instance; }
+  runtime::frame_clock& pacing_clock() noexcept { return pacing; }
+  void on_frame_prelude(double frame_delta, const runtime::frame_budget& budget);
+  void poll();
+  bool should_quit() const noexcept;
+  double consume_frame_delta() noexcept;
+};
+```
+
+`Bundle::on_frame_prelude` is a scheduler-thread barrier: it runs once after
+poll and clock update, before any logic or record phase (including parallel
+modes), and must return before workers start. It is the place for resource
+upload checks, GPU probes, and other budgeted frame-start services. It is timed
+in `frame_stats::prelude_time`. Pacing waits are scheduler-owned and use
+`pacing_clock().sleep_until()`; there is no bundle-level throttle hook.
+
+`pipeline_scheduler<runtime::pipeline_schedule_policy::serial, app_bundle>` owns the bundle and
+exposes `run()`, deterministic `step_frame(frame_delta)` /
+`step_frame(frame_delta, budget)`, `request_quit()`, `stats()`,
+`frame_index()`, and `last_error()`.
+
+## Error and lifetime rules
+
+- Recording failure, command execution failure, or present failure returns
+  `std::errc::io_error`; `step_frame` returns `std::expected<bool, error_code>`.
+- Stage exceptions propagate; the stepping guard is reset and the frame is not
+  recorded in statistics.
+- Quit checks run after poll, prelude, logic, and record. Remaining phases are
+  skipped.
+- `frame_context` borrows Diligent texture views; they must stay alive for the
+  record call. It also carries the frame budget for the record phase.
+- No stage or pipeline callback is virtual.
+
+## Removed APIs
+
+The following runtime headers/sources were removed:
+
+- `frame_pipeline.hpp` / `.cpp`
+- `frame_stage.hpp` / `.cpp`
+- `frame_prelude.hpp`
+
+`render-core`, `ui`, and `sandbox-demo` have not been migrated yet and are
+expected to fail to build against this runtime revision.

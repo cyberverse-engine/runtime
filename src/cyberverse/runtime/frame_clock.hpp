@@ -18,10 +18,11 @@ namespace runtime {
 /**
  * @brief Monotonic clock used for render pacing and wait deadlines.
  *
- * The frame delta itself still comes from @ref frame_pipeline::tick_clock so
- * applications can inject synthetic time. A `frame_clock` only answers "what
- * time is it now" and "sleep until this deadline"; it lets tests provide a
- * deterministic pacing clock without touching the real system clock.
+ * The frame delta itself still comes from the application's
+ * pipeline_scheduler PipelineBundle::consume_frame_delta so callers can inject synthetic time. A
+ * `frame_clock` only answers "what time is it now" and "sleep until this
+ * deadline"; it lets tests provide a deterministic pacing clock without
+ * touching the real system clock.
  */
 class frame_clock {
 public:

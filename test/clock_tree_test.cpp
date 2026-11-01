@@ -1,3 +1,4 @@
+#define CYBERVERSE_TEST_ONLY
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 

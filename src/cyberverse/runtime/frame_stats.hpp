@@ -13,43 +13,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <string_view>
 
 namespace cyberverse {
 namespace runtime {
-
-/**
- * @brief Read-only snapshot of one stage's latest frame.
- *
- * The name is a view into the owning pipeline's stage storage. It is valid
- * until a stage is added, erased, or cleared.
- */
-struct frame_stage_stats {
-  std::string_view name;
-  uint64_t stage_id = 0;
-  int group = 0;
-  bool enabled = true;
-  bool receive_update = true;
-  bool receive_render = true;
-  double update_time = 0.0;
-  double render_time = 0.0;
-  int fixed_steps = 0;
-  double alpha = 0.0;
-  double clock_delta = 0.0;
-  uint64_t tick = 0;
-};
-
-/**
- * @brief Read-only snapshot of one frame prelude's latest execution.
- *
- * The name is a view into the owning pipeline's prelude storage. It is valid
- * until a prelude is added, erased, or cleared.
- */
-struct frame_prelude_stats {
-  std::string_view name;
-  int order = 0;
-  double time = 0.0;
-};
 
 /**
  * @brief One measured frame.
@@ -64,21 +30,24 @@ struct frame_sample {
   /** Time spent executing logic updates in this frame. */
   double logic_time = 0.0;
 
-  /** Time spent rendering and presenting in this frame. */
-  double render_time = 0.0;
+  /** Time spent recording, submitting, and presenting in this frame. */
+  double record_submit_present_time = 0.0;
 
   /** Number of fixed logic steps executed in this frame. */
-  int logic_steps = 0;
+  int fixed_logic_steps = 0;
 
   /** Time spent executing frame preludes in this frame. */
   double prelude_time = 0.0;
+
+  /** Fence-pool expansions caused by no free fence in this frame. */
+  std::uint32_t fence_pool_expansions = 0;
 };
 
 /**
  * @brief Exponentially smoothed frame timing and health flags.
  *
  * Every recorded sample updates four independent EMAs: frame interval, prelude
- * time, logic time, and render time. The first sample initializes the EMAs
+ * time, logic time, and record+submit+present time. The first sample initializes the EMAs
  * directly; it does not raise the jitter or over-budget flags because startup
  * work is not a representative steady-state frame.
  *
@@ -143,8 +112,8 @@ public:
   /** @brief Smoothed logic time in seconds (0 before the first sample). */
   double smoothed_logic_time() const noexcept;
 
-  /** @brief Smoothed render time in seconds (0 before the first sample). */
-  double smoothed_render_time() const noexcept;
+  /** @brief Smoothed record+submit+present time in seconds (0 before the first sample). */
+  double smoothed_record_submit_present_time() const noexcept;
 
   /**
    * @brief Instantaneous frames per second derived from the smoothed interval.
@@ -159,8 +128,8 @@ public:
   /** @brief Smoothed logic time divided by the frame budget. */
   double logic_utilization() const noexcept;
 
-  /** @brief Smoothed render time divided by the frame budget. */
-  double render_utilization() const noexcept;
+  /** @brief Smoothed record+submit+present time divided by the frame budget. */
+  double record_submit_present_utilization() const noexcept;
 
   /**
    * @brief Return whether the last @ref jitter_streak_threshold frames jittered.
@@ -173,7 +142,13 @@ public:
   bool is_over_budget() const noexcept;
 
   /** @brief Number of recorded samples since construction or @ref reset. */
-  uint64_t total_frames() const noexcept;
+  std::uint64_t total_frames() const noexcept;
+
+  /** @brief Fence-pool growths in the most recently recorded frame. */
+  std::uint32_t last_fence_pool_expansions() const noexcept;
+
+  /** @brief Sum of fence-pool growths since construction or @ref reset. */
+  std::uint64_t total_fence_pool_expansions() const noexcept;
 
   /**
    * @brief Change the frame budget used by utilization and over-budget checks.
@@ -218,8 +193,10 @@ private:
   double smoothed_frame_time_ = 0.0;
   double smoothed_prelude_time_ = 0.0;
   double smoothed_logic_time_ = 0.0;
-  double smoothed_render_time_ = 0.0;
-  uint64_t total_frames_ = 0;
+  double smoothed_record_submit_present_time_ = 0.0;
+  std::uint64_t total_frames_ = 0;
+  std::uint32_t last_fence_pool_expansions_ = 0;
+  std::uint64_t total_fence_pool_expansions_ = 0;
   int jitter_streak_ = 0;
   int over_budget_streak_ = 0;
   bool has_sample_ = false;

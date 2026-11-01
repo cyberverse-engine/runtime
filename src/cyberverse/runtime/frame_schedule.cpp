@@ -140,7 +140,7 @@ void frame_schedule::observe(const frame_stats& stats) noexcept {
   }
   frames_since_adjust_ = 0;
 
-  const double utilization = std::max(stats.logic_utilization(), stats.render_utilization());
+  const double utilization = std::max(stats.logic_utilization(), stats.record_submit_present_utilization());
 
   if (stats.is_over_budget()) {
     target_render_hz_ = std::max(config_.min_render_hz, target_render_hz_ * kShrinkFactor);

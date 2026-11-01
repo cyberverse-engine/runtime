@@ -1,56 +1,174 @@
+#define CYBERVERSE_TEST_ONLY
 #include <benchmark/benchmark.h>
 
 #include <memory>
-#include <string>
+#include <tuple>
+#include <vector>
 
 #include "cyberverse/runtime.hpp"
 
 using cyberverse::runtime::clock_tree;
 using cyberverse::runtime::frame_budget;
-using cyberverse::runtime::frame_pipeline;
+using cyberverse::runtime::frame_context;
 using cyberverse::runtime::frame_sample;
 using cyberverse::runtime::frame_schedule;
-using cyberverse::runtime::frame_stage;
-using cyberverse::runtime::frame_stage_options;
 using cyberverse::runtime::frame_stats;
+using cyberverse::runtime::logic_pipeline;
+using cyberverse::runtime::logic_stage;
+using cyberverse::runtime::pipeline_schedule_policy;
+using cyberverse::runtime::pipeline_scheduler;
+using cyberverse::runtime::record_context;
+using cyberverse::runtime::record_pipeline;
+using cyberverse::runtime::record_stage;
 using cyberverse::runtime::schedule_config;
+using cyberverse::runtime::snapshot;
+using cyberverse::runtime::steady_frame_clock;
+using cyberverse::runtime::submit_runner;
 
 namespace {
 
-class null_stage final : public frame_stage {
-public:
-  explicit null_stage(bool use_fixed_step) : frame_stage(use_fixed_step) {}
-
-  void on_update(double, uint64_t, const frame_budget&) override {}
-  void on_render(double, double, const frame_budget&) override {}
+struct fake_command_list {
+  std::vector<int> commands;
 };
-
-class null_pipeline final : public frame_pipeline {
-public:
-  using frame_pipeline::frame_pipeline;
-
-  double tick_clock() noexcept override { return 1.0 / 60.0; }
-  void on_poll() noexcept override {}
-  void on_present() noexcept override {}
-  bool should_quit_requested() noexcept override { return false; }
-  void on_throttle_wait(double) override {}
+struct fake_deferred_context {
+  std::vector<int> commands;
 };
-
-void add_null_stage(frame_pipeline& pipeline,
-                    std::string name,
-                    bool use_fixed_step,
-                    clock_tree& tree,
-                    frame_stage_options options = {}) {
-  auto stage = std::make_unique<null_stage>(use_fixed_step);
-  auto result = pipeline.add_stage(name, std::move(stage), tree.ensure(name), options);
-  if (!result.has_value()) {
-    benchmark::DoNotOptimize(result);
+struct fake_immediate_context {
+  int executed = 0;
+};
+struct fake_swap_chain {
+  int presents = 0;
+};
+struct fake_recorder {
+  using deferred_context = fake_deferred_context;
+  using immediate_context_id_type = Diligent::Uint32;
+  using command_list = std::shared_ptr<fake_command_list>;
+  static void begin_record(deferred_context& ddc, immediate_context_id_type) { ddc.commands.clear(); }
+  static std::optional<command_list> finish_record(deferred_context& ddc) {
+    auto commands = std::make_shared<fake_command_list>();
+    commands->commands = ddc.commands;
+    return commands;
   }
-}
+};
+
+struct fake_frame_backend {
+  using immediate_context = fake_immediate_context;
+  using swap_chain = fake_swap_chain;
+  using immediate_context_id_type = Diligent::Uint32;
+  static bool execute(immediate_context& immediate, fake_recorder::command_list&) {
+    ++immediate.executed;
+    return true;
+  }
+
+  static void wait_idle(immediate_context&) {}
+};
+
+struct fake_presenter {
+  bool operator()(fake_swap_chain& swap, bool) const {
+    ++swap.presents;
+    return true;
+  }
+};
+
+class benchmark_fence_pool {
+public:
+  [[nodiscard]] std::shared_ptr<cyberverse::runtime::fence_timeline> timeline() const noexcept { return timeline_; }
+  bool acquire(std::uint64_t) { return true; }
+  bool signal(std::uint64_t value) {
+    timeline_->completed.store(value, std::memory_order_release);
+    return true;
+  }
+  void poll_completed() noexcept {}
+  void cancel(std::uint64_t) noexcept {}
+  [[nodiscard]] std::uint32_t fence_pool_expansions() const noexcept { return 0; }
+  void reset_fence_pool_expansions() noexcept {}
+
+private:
+  std::shared_ptr<cyberverse::runtime::fence_timeline> timeline_ =
+      std::make_shared<cyberverse::runtime::fence_timeline>();
+};
+
+struct fixed_stage final : logic_stage<fixed_stage, int, true> {
+  void update_impl(double) { ++calls; }
+  int calls = 0;
+};
+struct variable_stage final : logic_stage<variable_stage, int, false> {
+  void update_impl(double) { ++calls; }
+  int calls = 0;
+};
+struct game_logic {
+  using payload_type = int;
+  std::size_t fixed_step_stage_size() const noexcept { return 1; }
+  std::size_t variable_step_stage_size() const noexcept { return 1; }
+  template <typename Visitor>
+  void for_each_fixed_step_stages(Visitor&& visitor) {
+    visitor(fixed);
+  }
+  template <typename Visitor>
+  void for_each_variable_step_stages(Visitor&& visitor) {
+    visitor(variable);
+  }
+  int extract() { return fixed.calls + variable.calls; }
+  fixed_stage fixed;
+  variable_stage variable;
+};
+
+struct record_stage_impl final : record_stage<record_stage_impl, int, fake_deferred_context> {
+  void record_impl(const snapshot<int>& snap, const record_context&, fake_deferred_context& ddc) {
+    ddc.commands.push_back(snap.payload);
+  }
+};
+struct game_record {
+  using payload_type = int;
+  std::size_t stage_size() const noexcept { return 1; }
+  template <typename Visitor>
+  void for_each_stages(Visitor&& visitor) {
+    visitor(stage);
+  }
+  record_stage_impl stage;
+};
+
+struct benchmark_bundle {
+  using recorder_type = fake_recorder;
+  using frame_backend_type = fake_frame_backend;
+  using logic_pipeline_types = std::tuple<logic_pipeline<game_logic>>;
+  using record_pipeline_types = std::tuple<record_pipeline<game_record, fake_recorder, fake_frame_backend>>;
+  using submit_runner_type = submit_runner<fake_recorder, fake_presenter, fake_frame_backend, benchmark_fence_pool>;
+
+  clock_tree clock_tree_instance;
+  frame_schedule schedule_instance;
+  steady_frame_clock pacing_instance;
+  fake_deferred_context deferred;
+  fake_immediate_context immediate;
+  fake_swap_chain swap;
+  submit_runner_type submit{ immediate, swap, std::make_unique<benchmark_fence_pool>() };
+  logic_pipeline_types logic{ clock_tree_instance.ensure("game") };
+  record_pipeline_types record;
+
+  logic_pipeline_types& logic_pipelines() noexcept { return logic; }
+  record_pipeline_types& record_pipelines() noexcept { return record; }
+  fake_deferred_context& deferred_context() noexcept { return deferred; }
+  fake_frame_backend::immediate_context_id_type immediate_context_id() const noexcept { return 0; }
+  submit_runner_type& submit_runner() noexcept { return submit; }
+  frame_context make_frame_context(uint64_t frame_index, double frame_delta, frame_budget budget) {
+    return frame_context{ nullptr, nullptr, {}, frame_index, frame_delta, budget };
+  }
+  clock_tree& clocks() noexcept { return clock_tree_instance; }
+  frame_schedule& schedule() noexcept { return schedule_instance; }
+  cyberverse::runtime::frame_clock& pacing_clock() noexcept { return pacing_instance; }
+  void on_frame_prelude(double, const frame_budget&) {}
+  void poll() noexcept {}
+  bool should_quit() const noexcept { return false; }
+  double consume_frame_delta() noexcept { return 1.0 / 60.0; }
+};
 
 void fill_over_budget_stats(frame_stats& stats) {
   for (int i = 0; i < 8; ++i) {
-    stats.record_frame({ 0.030, 0.012, 0.012, 1 });
+    stats.record_frame(frame_sample{ .frame_time = 0.030,
+                                     .logic_time = 0.012,
+                                     .record_submit_present_time = 0.012,
+                                     .fixed_logic_steps = 1,
+                                     .prelude_time = 0.0 });
   }
 }
 
@@ -76,22 +194,11 @@ static void BM_SchedulerStepCatchUp(benchmark::State& state) {
 }
 BENCHMARK(BM_SchedulerStepCatchUp);
 
-static void BM_SchedulerStepClamped(benchmark::State& state) {
-  frame_schedule schedule;
-  auto scheduler = schedule.new_fixed_step_scheduler();
-  for (auto _ : state) {
-    auto result = scheduler.step(1.0);
-    benchmark::DoNotOptimize(result);
-  }
-}
-BENCHMARK(BM_SchedulerStepClamped);
-
 static void BM_ClockTreeUpdate(benchmark::State& state) {
   clock_tree tree;
   for (int i = 0; i < 16; ++i) {
     tree.ensure("stage" + std::to_string(i));
   }
-
   for (auto _ : state) {
     tree.update(1.0 / 60.0);
     double root_delta = tree.root()->delta();
@@ -100,54 +207,29 @@ static void BM_ClockTreeUpdate(benchmark::State& state) {
 }
 BENCHMARK(BM_ClockTreeUpdate);
 
-static void BM_ClockQueries(benchmark::State& state) {
-  clock_tree tree;
-  auto clock = tree.ensure("game/ui");
-  clock->set_time_scale(0.5);
-  tree.update(1.0 / 60.0);
-
-  for (auto _ : state) {
-    double delta = clock->delta();
-    double scale = clock->effective_time_scale();
-    bool paused = clock->is_paused();
-    benchmark::DoNotOptimize(delta);
-    benchmark::DoNotOptimize(scale);
-    benchmark::DoNotOptimize(paused);
-  }
-}
-BENCHMARK(BM_ClockQueries);
-
-static void BM_ScheduleThrottleDecision(benchmark::State& state) {
-  frame_schedule schedule;
-  for (auto _ : state) {
-    bool throttle = schedule.should_throttle(0.010);
-    benchmark::DoNotOptimize(throttle);
-  }
-}
-BENCHMARK(BM_ScheduleThrottleDecision);
-
 static void BM_ScheduleObserve(benchmark::State& state) {
   schedule_config config;
   config.auto_adjust_interval = 1;
   frame_schedule schedule(config);
   frame_stats stats(0.1, 1.0 / 60.0);
   fill_over_budget_stats(stats);
-
   for (auto _ : state) {
     schedule.observe(stats);
-    double target_hz = schedule.target_render_hz();
-    benchmark::DoNotOptimize(target_hz);
+    benchmark::DoNotOptimize(schedule.target_render_hz());
   }
 }
 BENCHMARK(BM_ScheduleObserve);
 
 static void BM_StatsRecord(benchmark::State& state) {
   frame_stats stats;
-  const frame_sample sample{ 1.0 / 60.0, 0.002, 0.004, 1 };
+  const frame_sample sample{ .frame_time = 1.0 / 60.0,
+                             .logic_time = 0.002,
+                             .record_submit_present_time = 0.004,
+                             .fixed_logic_steps = 1,
+                             .prelude_time = 0.0 };
   for (auto _ : state) {
     stats.record_frame(sample);
-    double smoothed = stats.smoothed_frame_time();
-    benchmark::DoNotOptimize(smoothed);
+    benchmark::DoNotOptimize(stats.smoothed_frame_time());
   }
 }
 BENCHMARK(BM_StatsRecord);
@@ -155,144 +237,38 @@ BENCHMARK(BM_StatsRecord);
 static void BM_StatsQueries(benchmark::State& state) {
   frame_stats stats;
   for (int i = 0; i < 8; ++i) {
-    stats.record_frame({ 1.0 / 60.0, 0.002, 0.004, 1 });
+    stats.record_frame(frame_sample{ .frame_time = 1.0 / 60.0,
+                                     .logic_time = 0.002,
+                                     .record_submit_present_time = 0.004,
+                                     .fixed_logic_steps = 1,
+                                     .prelude_time = 0.0 });
   }
-
   for (auto _ : state) {
     bool unhealthy = stats.is_jittering() || stats.is_over_budget();
-    double fps = stats.average_fps();
     benchmark::DoNotOptimize(unhealthy);
-    benchmark::DoNotOptimize(fps);
+    benchmark::DoNotOptimize(stats.average_fps());
   }
 }
 BENCHMARK(BM_StatsQueries);
 
-static void BM_StatsPercentile(benchmark::State& state) {
-  frame_stats stats(0.1, 1.0 / 60.0, 120);
-  for (int i = 0; i < 120; ++i) {
-    stats.record_frame({ 0.010 + 0.0001 * static_cast<double>(i), 0.002, 0.004, 1 });
-  }
-
+static void BM_PipelineSchedulerSerial(benchmark::State& state) {
+  pipeline_scheduler<pipeline_schedule_policy::serial, benchmark_bundle> scheduler;
   for (auto _ : state) {
-    double p95 = stats.percentile(0.95);
-    double low = stats.min_frame_time();
-    double high = stats.max_frame_time();
-    benchmark::DoNotOptimize(p95);
-    benchmark::DoNotOptimize(low);
-    benchmark::DoNotOptimize(high);
+    auto result = scheduler.step_frame(1.0 / 60.0);
+    benchmark::DoNotOptimize(result);
   }
 }
-BENCHMARK(BM_StatsPercentile);
+BENCHMARK(BM_PipelineSchedulerSerial);
 
-static void BM_PipelineStepFixed(benchmark::State& state) {
-  auto tree = std::make_shared<clock_tree>();
-  null_pipeline pipeline(frame_schedule{}, tree);
-  add_null_stage(pipeline, "game", true, *tree);
-
+static void BM_LogicPipelineFixed(benchmark::State& state) {
+  clock_tree tree;
+  logic_pipeline<game_logic> pipeline(tree.ensure("game"));
   for (auto _ : state) {
-    bool running = pipeline.step_frame(1.0 / 60.0);
-    benchmark::DoNotOptimize(running);
+    tree.update(1.0 / 60.0);
+    auto snap = pipeline.run();
+    benchmark::DoNotOptimize(snap);
   }
 }
-BENCHMARK(BM_PipelineStepFixed);
-
-static void BM_PipelineStepMixed(benchmark::State& state) {
-  auto tree = std::make_shared<clock_tree>();
-  null_pipeline pipeline(frame_schedule{}, tree);
-  add_null_stage(pipeline, "game", true, *tree);
-  add_null_stage(pipeline, "ui", false, *tree);
-
-  for (auto _ : state) {
-    bool running = pipeline.step_frame(1.0 / 60.0);
-    benchmark::DoNotOptimize(running);
-  }
-}
-BENCHMARK(BM_PipelineStepMixed);
-
-static void BM_PipelineStepCatchUp(benchmark::State& state) {
-  auto tree = std::make_shared<clock_tree>();
-  null_pipeline pipeline(frame_schedule{}, tree);
-  add_null_stage(pipeline, "game", true, *tree);
-
-  for (auto _ : state) {
-    bool running = pipeline.step_frame(0.050);
-    benchmark::DoNotOptimize(running);
-  }
-}
-BENCHMARK(BM_PipelineStepCatchUp);
-
-static void BM_PipelineStepManyStages(benchmark::State& state) {
-  auto tree = std::make_shared<clock_tree>();
-  null_pipeline pipeline(frame_schedule{}, tree);
-  const int stage_count = static_cast<int>(state.range(0));
-  for (int i = 0; i < stage_count; ++i) {
-    frame_stage_options options;
-    options.update_order = i % 3;
-    options.render_order = (stage_count - i) % 3;
-    add_null_stage(pipeline, "stage" + std::to_string(i), i % 2 == 0, *tree, options);
-  }
-
-  for (auto _ : state) {
-    bool running = pipeline.step_frame(1.0 / 60.0);
-    benchmark::DoNotOptimize(running);
-  }
-
-  state.counters["stages"] = stage_count;
-}
-BENCHMARK(BM_PipelineStepManyStages)->Arg(1)->Arg(4)->Arg(16);
-
-static void BM_PipelineStepFiltered(benchmark::State& state) {
-  auto tree = std::make_shared<clock_tree>();
-  null_pipeline pipeline(frame_schedule{}, tree);
-  for (int i = 0; i < 8; ++i) {
-    frame_stage_options options;
-    options.update_order = i;
-    options.render_order = 7 - i;
-    options.receive_update = i % 2 == 0;
-    options.receive_render = i % 3 != 0;
-    add_null_stage(pipeline, "stage" + std::to_string(i), i % 2 == 0, *tree, options);
-  }
-
-  for (auto _ : state) {
-    bool running = pipeline.step_frame(1.0 / 60.0);
-    benchmark::DoNotOptimize(running);
-  }
-}
-BENCHMARK(BM_PipelineStepFiltered);
-
-static void BM_PipelineStepPerStageFrequency(benchmark::State& state) {
-  auto tree = std::make_shared<clock_tree>();
-  null_pipeline pipeline(frame_schedule{}, tree);
-
-  frame_stage_options physics_options;
-  physics_options.target_logic_hz = 120.0;
-  add_null_stage(pipeline, "game", true, *tree);
-  add_null_stage(pipeline, "physics", true, *tree, physics_options);
-
-  for (auto _ : state) {
-    bool running = pipeline.step_frame(1.0 / 60.0);
-    benchmark::DoNotOptimize(running);
-  }
-}
-BENCHMARK(BM_PipelineStepPerStageFrequency);
-
-static void BM_PipelineStageStats(benchmark::State& state) {
-  auto tree = std::make_shared<clock_tree>();
-  null_pipeline pipeline(frame_schedule{}, tree);
-  for (int i = 0; i < 8; ++i) {
-    add_null_stage(pipeline, "stage" + std::to_string(i), i % 2 == 0, *tree);
-  }
-  bool running = pipeline.step_frame(1.0 / 60.0);
-  benchmark::DoNotOptimize(running);
-
-  for (auto _ : state) {
-    const auto& stats = pipeline.stage_stats();
-    std::size_t count = stats.size();
-    uint64_t id = stats.front().stage_id;
-    benchmark::DoNotOptimize(count);
-    benchmark::DoNotOptimize(id);
-  }
-}
-BENCHMARK(BM_PipelineStageStats);
+BENCHMARK(BM_LogicPipelineFixed);
 
 BENCHMARK_MAIN();

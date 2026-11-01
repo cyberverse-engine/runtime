@@ -109,7 +109,7 @@ public:
    * every child. Call this once per frame on the root, or use
    * @ref clock_tree::update.
    */
-  void update(double real_delta) noexcept;
+  void update(double frame_delta) noexcept;
 
   /** @brief Return whether a direct child with this name exists. */
   bool contains(std::string_view name) const noexcept;

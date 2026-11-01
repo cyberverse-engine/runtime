@@ -58,8 +58,8 @@ double clock_node::delta() const noexcept { return frame_delta_; }
 
 double clock_node::total_time() const noexcept { return total_time_; }
 
-void clock_node::update(double real_delta) noexcept {
-  const double delta = sanitize_delta(real_delta);
+void clock_node::update(double frame_delta) noexcept {
+  const double delta = sanitize_delta(frame_delta);
   frame_delta_ = is_paused() ? 0.0 : delta * effective_time_scale();
   total_time_ += frame_delta_;
 

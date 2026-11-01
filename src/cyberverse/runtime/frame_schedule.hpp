@@ -189,7 +189,7 @@ public:
    * consistently missed frames and slowly recovered while there is CPU
    * headroom. The method is a no-op for unlimited schedules and when the
    * configured minimum equals the desired rate. It is normally called once per
-   * frame by @ref frame_pipeline after recording a sample.
+   * frame by pipeline_scheduler after recording a sample.
    */
   void observe(const frame_stats& stats) noexcept;
 
@@ -238,7 +238,7 @@ private:
  *
  * The scheduler owns only an accumulator plus either a live schedule reference
  * or a standalone configuration. It has no clock and no thread affinity: the
- * stage clock's effective delta is supplied by @ref frame_pipeline. Two
+ * logic stage clock's effective delta is supplied by pipeline_scheduler. Two
  * schedulers created from the same schedule can therefore accumulate different
  * deltas (for example a one-times game clock and a half-speed slow-motion
  * clock) without affecting each other.

@@ -1,3 +1,4 @@
+#define CYBERVERSE_TEST_ONLY
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -8,6 +9,7 @@
 #include "cyberverse/runtime/frame_stats.hpp"
 
 using Catch::Approx;
+using cyberverse::runtime::frame_sample;
 using cyberverse::runtime::frame_schedule;
 using cyberverse::runtime::frame_stats;
 using cyberverse::runtime::schedule_config;
@@ -20,7 +22,8 @@ constexpr double kTolerance = 1e-9;
 
 void record_over_budget_frames(frame_stats& stats, int count) {
   for (int i = 0; i < count; ++i) {
-    stats.record_frame({ 0.025, 0.002, 0.002, 1 });
+    stats.record_frame(frame_sample{
+        .frame_time = 0.025, .logic_time = 0.002, .record_submit_present_time = 0.002, .fixed_logic_steps = 1 });
   }
 }
 
@@ -232,7 +235,8 @@ TEST_CASE("frame_schedule recovers the render rate when there is headroom", "[ru
   REQUIRE(lowered < schedule.desired_render_hz());
 
   frame_stats good_stats(0.5, kLogicStep);
-  good_stats.record_frame({ kLogicStep, 0.001, 0.001, 1 });
+  good_stats.record_frame(frame_sample{
+      .frame_time = kLogicStep, .logic_time = 0.001, .record_submit_present_time = 0.001, .fixed_logic_steps = 1 });
   schedule.observe(good_stats);
 
   CHECK(schedule.target_render_hz() > lowered);
