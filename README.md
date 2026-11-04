@@ -52,6 +52,7 @@ Bundle::make_frame_context(frame_index, frame_delta, budget)
 all record_pipeline::record(...)
 submit_runner.submit(...) for each recorded pass
 submit_runner.present()                       // once per frame
+deferred_context.FinishFrame()                // when provided (Diligent)
 frame_stats.record_frame(...)
 schedule.observe(stats)
 ```
@@ -212,6 +213,10 @@ struct world_record_bundle {
 A record bundle must provide `stage_size()` and `for_each_stages()`, as
 required by `RecordStageBundle`. `record_pipeline<Stages, Recorder, Backend>` calls `begin_record`, every stage,
 then `finish_record`, and returns a `recorded_pass` or `std::errc::io_error`.
+After submit/present, the scheduler calls `FinishFrame()` on the deferred
+context when that method exists. Diligent deferred contexts require this to
+release their per-frame dynamic/upload heaps; omitting it eventually exhausts
+the 8 MB dynamic heap.
 `Recorder` supplies command recording; `Backend` supplies the immediate-context
 id type and command execution. A pass is one command list, not a
 complete frame: 3D and UI may each produce a pass. Every stage receives the pass's `fence_token` through

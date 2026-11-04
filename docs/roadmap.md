@@ -120,7 +120,8 @@ runtime 依赖 C++ 标准库与 DiligentCore。默认 recorder 使用 Diligent d
 ## 稳定性契约
 
 - serial 帧顺序固定：release_pending → poll → clock update → on_frame_prelude →
-  prepare → logic → frame context → record → submit → present → stats。
+  prepare → logic → frame context → record → submit → present →
+  deferred_context.FinishFrame（存在时） → stats。
 - 只有 `pipeline_schedule_policy::serial` 可实例化；其他 policy 产生编译错误。
 - `PipelineBundle` 提供 `frame_backend_type`；`immediate_context_id()` 返回该 backend
   的 `immediate_context_id_type`。
@@ -132,6 +133,8 @@ runtime 依赖 C++ 标准库与 DiligentCore。默认 recorder 使用 Diligent d
 - `frame_context` 的 frame_index/frame_delta/budget 由 scheduler/bundle 填充。
 - `record_pipeline` 每个 stage 顺序执行；`finish_record` 失败返回 io_error；stage
   异常传播且不产生 recorded_pass。
+- Diligent deferred context 在每帧 submit/present 后调用 `FinishFrame()`，释放
+  dynamic/upload heap；否则会在约数百帧后耗尽 8 MB dynamic heap。
 - `record_context::completion` 是当前 pass 的 fence token；同 pass 的所有 stage
   共享同一 token。`record_context::retain()` 持有 GPU 资源，直到 pass 释放。
 - `submit_runner::present` 每帧一次；`release_pending()` 只释放 complete/cancelled pass；pending/failed 保留到 `wait_idle()`。

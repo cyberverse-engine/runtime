@@ -196,6 +196,13 @@ public:
     }
     const double submit_time = detail::seconds_between(submit_start, detail::frame_clock_type::now());
 
+    // Diligent deferred contexts retain dynamic/upload heap allocations until
+    // FinishFrame(). Command lists are already executed by present() here, so
+    // this is the correct point to release those per-frame heaps.
+    if constexpr (requires { bundle_.deferred_context().FinishFrame(); }) {
+      bundle_.deferred_context().FinishFrame();
+    }
+
     int fixed_steps = 0;
     std::apply(
         [&](const auto&... frame) {

@@ -19,6 +19,9 @@ using fake_command_list_ptr = std::shared_ptr<fake_command_list>;
 struct fake_deferred_context {
   std::vector<int> commands;
   bool begun = false;
+  int finish_frames = 0;
+
+  void FinishFrame() { ++finish_frames; }
 };
 
 struct fake_immediate_context {

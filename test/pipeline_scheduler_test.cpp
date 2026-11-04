@@ -256,6 +256,7 @@ TEST_CASE("pipeline_scheduler runs the serial logic-record-submit chain", "[runt
   CHECK(scheduler.bundle().immediate.executed.size() == 1);
   CHECK(scheduler.bundle().immediate.executed[0] == std::vector<int>{ 2, 0 });
   CHECK(scheduler.bundle().swap.presents == 1);
+  CHECK(scheduler.bundle().deferred.finish_frames == 1);
   CHECK(scheduler.stats().total_frames() == 1);
   CHECK(scheduler.stats().smoothed_logic_time() >= 0.0);
   CHECK(scheduler.stats().smoothed_record_submit_present_time() >= 0.0);

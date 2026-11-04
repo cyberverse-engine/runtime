@@ -106,7 +106,9 @@ recorder; tests substitute a fake `Recorder`.
   during record.
 - `pipeline_schedule_policy::serial` runs:
   `release_pending → poll → clocks.update → Bundle::on_frame_prelude → prepare →
-  logic → frame_context → record → submit → present → stats`.
+  logic → frame_context → record → submit → present → deferred FinishFrame → stats`.
+  The scheduler calls `FinishFrame()` on the bundle deferred context when that
+  method exists; Diligent requires it to release per-frame dynamic/upload heaps.
 - `PipelineBundle` is the pipeline composition root. It must provide
   `logic_pipeline_types`, `record_pipeline_types`, `recorder_type`,
   `submit_runner_type`, `frame_backend_type`, pipeline/context/accessor methods,
@@ -155,9 +157,9 @@ recorder; tests substitute a fake `Recorder`.
 
 ## Removed APIs
 
-`frame_pipeline`, `frame_stage`, and `frame_prelude` were removed. The
-`render-core`, `ui`, and `sandbox-demo` repositories have not been migrated yet;
-they are expected to fail against this runtime revision.
+`frame_pipeline`, `frame_stage`, and `frame_prelude` were removed.
+`render-core`, `ui`, `diagnosis`, and `sandbox-demo` have migrated to the
+logic/record/submit architecture.
 
 ## Git
 
