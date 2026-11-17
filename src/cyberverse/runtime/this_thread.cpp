@@ -13,6 +13,7 @@
 namespace cyberverse::runtime {
 namespace {
 
+// Thread-local because the render role is a property of the executing thread.
 thread_local bool render_thread = false;
 
 } // namespace

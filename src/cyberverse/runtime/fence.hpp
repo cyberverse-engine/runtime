@@ -77,18 +77,34 @@ public:
 private:
   friend struct detail::fence_token_access;
 
+  /** @brief Attach this token to a submitted value and its completion timeline. */
   void bind(std::shared_ptr<fence_timeline> timeline, std::uint64_t submit_value) noexcept;
+
+  /** @brief Reset the status to the no-fence state. */
   void mark_none() noexcept;
+
+  /** @brief Mark the pass as cancelled without waiting for the GPU. */
   void cancel() noexcept;
+
+  /** @brief Mark the pass as failed after an acquire/execute/signal failure. */
   void fail() noexcept;
+
+  /** @brief Cancel only if the pass was never submitted. */
   void cancel_if_unsubmitted() noexcept;
 
+  /** @brief Shared token state; copies of a token point at the same object. */
   struct state {
+    /** @brief Current lifecycle state. */
     std::atomic<fence_status> status{ fence_status::unsubmitted };
+
+    /** @brief Submit value used to resolve pending against the timeline. */
     std::atomic<std::uint64_t> value{ 0 };
+
+    /** @brief Completion watermark shared with the fence pool. */
     std::shared_ptr<fence_timeline> timeline;
   };
 
+  /** @brief Shared state; null only for a moved-from token. */
   std::shared_ptr<state> state_;
 };
 

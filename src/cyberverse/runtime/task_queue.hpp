@@ -76,9 +76,13 @@ public:
   private:
     friend class task_queue;
 
+    /** @brief Lock the queue's any-thread lane until destruction. */
     explicit pop_locker(task_queue& queue);
 
+    /** @brief Queue whose any-thread lane is locked. */
     task_queue* queue_ = nullptr;
+
+    /** @brief Mutex lock owned for the locker's lifetime. */
     std::unique_lock<std::mutex> lock_;
   };
 
@@ -144,6 +148,7 @@ public:
   [[nodiscard]] pop_locker_type pop_locker();
 
 private:
+  /** @brief Pop one render-lane task; caller must be the render thread. */
   bool pop_render_thread(T& out) {
     if (render_thread_queue_.empty()) {
       return false;
@@ -153,6 +158,7 @@ private:
     return true;
   }
 
+  /** @brief Pop one any-lane task; caller must hold any_thread_mutex_. */
   bool pop_any_thread(T& out) {
     if (any_thread_queue_.empty()) {
       return false;
@@ -162,8 +168,13 @@ private:
     return true;
   }
 
+  /** @brief Single-thread lane owned by the render thread. */
   std::deque<T> render_thread_queue_;
+
+  /** @brief Cross-thread lane protected by any_thread_mutex_. */
   std::deque<T> any_thread_queue_;
+
+  /** @brief Guards only the any-thread lane. */
   std::mutex any_thread_mutex_;
 };
 

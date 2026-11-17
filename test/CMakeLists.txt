@@ -12,20 +12,18 @@ FetchContent_MakeAvailable(Catch2)
 
 add_executable(
   cyberverse_runtime_tests
-  clock_node_test.cpp
-  clock_tree_test.cpp
-  diligent_types_test.cpp
-  fence_pool_test.cpp
   fence_test.cpp
-  frame_budget_test.cpp
-  frame_schedule_test.cpp
-  frame_stats_test.cpp
+  fixed_step_scheduler_test.cpp
+  stats_test.cpp
   logic_pipeline_test.cpp
-  pipeline_scheduler_test.cpp
-  record_pipeline_test.cpp
-  submit_runner_test.cpp
+  render_pacer_test.cpp
+  stage_timing_test.cpp
   task_queue_test.cpp
   this_thread_test.cpp
+  time_budget_test.cpp
+  time_domain_test.cpp
+  time_domain_tree_test.cpp
+  time_source_test.cpp
 )
 
 target_link_libraries(

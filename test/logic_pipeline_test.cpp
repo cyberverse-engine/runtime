@@ -4,14 +4,14 @@
 
 #include <stdexcept>
 
-#include "cyberverse/runtime/clock_tree.hpp"
-#include "cyberverse/runtime/logic_pipeline.hpp"
-#include "cyberverse/runtime/logic_stage.hpp"
+#include "cyberverse/runtime/frame/logic_pipeline.hpp"
+#include "cyberverse/runtime/frame/logic_stage.hpp"
+#include "cyberverse/runtime/frame/time_domain_tree.hpp"
 
 using Catch::Approx;
-using cyberverse::runtime::clock_tree;
-using cyberverse::runtime::logic_pipeline;
+using cyberverse::runtime::frame::logic_pipeline;
 using cyberverse::runtime::logic_stage;
+using cyberverse::runtime::frame::time_domain_tree;
 
 namespace {
 
@@ -70,7 +70,7 @@ static_assert(cyberverse::runtime::LogicStageBundle<game_logic>);
 static_assert(!cyberverse::runtime::LogicStageBundle<missing_for_each_bundle>);
 
 TEST_CASE("logic_pipeline runs fixed steps then one variable step", "[runtime][logic]") {
-  clock_tree clocks;
+  time_domain_tree clocks;
   auto game_clock = clocks.ensure("game");
   logic_pipeline<game_logic> pipeline(game_clock);
 
@@ -90,7 +90,7 @@ TEST_CASE("logic_pipeline runs fixed steps then one variable step", "[runtime][l
 }
 
 TEST_CASE("logic_pipeline uses the clock delta", "[runtime][logic]") {
-  clock_tree clocks;
+  time_domain_tree clocks;
   auto game_clock = clocks.ensure("game");
   game_clock->set_time_scale(0.5);
   logic_pipeline<game_logic> pipeline(game_clock);

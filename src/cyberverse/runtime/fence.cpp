@@ -13,6 +13,8 @@
 namespace cyberverse {
 namespace runtime {
 
+// Every token starts with owned shared state so copies can observe the same
+// completion status, including a token copied by a record stage.
 fence_token::fence_token() : state_(std::make_shared<state>()) {}
 
 bool fence_token::has_state() const noexcept { return state_ != nullptr; }
@@ -27,6 +29,8 @@ fence_status fence_token::status() const noexcept {
     return current;
   }
 
+  // Resolve pending against the monotonic completed-value watermark. A value
+  // of zero means the token has not been bound to a submission yet.
   const std::uint64_t submit_value = state_->value.load(std::memory_order_acquire);
   const std::shared_ptr<fence_timeline> timeline = state_->timeline;
   if (timeline != nullptr && submit_value != 0 && timeline->completed.load(std::memory_order_acquire) >= submit_value) {
@@ -64,6 +68,8 @@ std::uint64_t fence_token::value() const noexcept {
 }
 
 void fence_token::bind(std::shared_ptr<fence_timeline> timeline, std::uint64_t submit_value) noexcept {
+  // A moved-from token has no state; recreate it before binding so the submit
+  // path never needs a separate null check.
   if (!state_) {
     state_ = std::make_shared<state>();
   }
@@ -91,6 +97,8 @@ void fence_token::fail() noexcept {
 }
 
 void fence_token::cancel_if_unsubmitted() noexcept {
+  // A recorded pass destroyed before submission must be marked cancelled, not
+  // failed; submitted passes keep their fence state for later release.
   if (state_ && state_->status.load(std::memory_order_acquire) == fence_status::unsubmitted) {
     state_->status.store(fence_status::cancelled, std::memory_order_release);
   }
