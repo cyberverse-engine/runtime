@@ -12,6 +12,13 @@ FetchContent_MakeAvailable(Catch2)
 
 add_executable(
   cyberverse_runtime_tests
+  atomic_shared_ptr_test.cpp
+  cooperative_task_test.cpp
+  execution_test.cpp
+  handle_test.cpp
+  scheduler_test.cpp
+  scope_handle_test.cpp
+  strand_test.cpp
   fence_test.cpp
   fixed_step_scheduler_test.cpp
   stats_test.cpp

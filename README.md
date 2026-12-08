@@ -13,6 +13,7 @@ render-core, or scene types.
 
 - C++23 standard library
 - `Threads::Threads` for the default time-source sleep
+- NVIDIA `stdexec` v0.11.0 for the `std::execution` integration
 
 ## Build and test
 
@@ -22,10 +23,23 @@ cmake --build /tmp/cyberverse-runtime-test
 ctest --test-dir /tmp/cyberverse-runtime-test --output-on-failure
 ```
 
-Tests are built and run under `/tmp`. They use deterministic clocks and do not
+`stdexec` is resolved from an existing `STDEXEC::stdexec` target, an installed
+`stdexec` package, `CYBERVERSE_STDEXEC_DIR`, the sibling `../stdexec` tree, or
+FetchContent (`v0.11.0`). Tests are built and run under `/tmp`. They use deterministic clocks and do not
 create a GPU device. Skip tests or benchmarks with
 `-DCYBERVERSE_RUNTIME_BUILD_TESTS=OFF` and
 `-DCYBERVERSE_RUNTIME_BUILD_BENCHMARKS=OFF`.
+
+Examples are off by default because runtime is also consumed as a fetched
+dependency. Build the examples with:
+
+```bash
+cmake -S . -B /tmp/cyberverse-runtime-example -DCYBERVERSE_RUNTIME_BUILD_EXAMPLES=ON
+cmake --build /tmp/cyberverse-runtime-example
+/tmp/cyberverse-runtime-example/examples/cyberverse_runtime_execution_handle
+/tmp/cyberverse-runtime-example/examples/cyberverse_runtime_execution_scope_handle
+/tmp/cyberverse-runtime-example/examples/cyberverse_runtime_execution_strand
+```
 
 ## Architecture
 
@@ -34,6 +48,10 @@ Public headers live under `src/cyberverse/runtime/` and are included through
 
 ```text
 time_source / steady_time_source          physical monotonic time
+runtime::execution::handle               non-owning progress/cancel observer
+runtime::execution::scope_handle         owning task handle with result
+runtime::execution::scheduler            explicit stdexec thread pool
+runtime::execution::strand               serial FIFO view over the pool
 frame::time_domain_tree                   logical pause/time-scale hierarchy
 frame::fixed_step_scheduler               fixed-step accumulator
 frame::render_pacer                       render-rate pacing and adaptation
@@ -42,12 +60,76 @@ frame::time_budget                        read-only remaining-time view
 logic_stage (CRTP) -> logic_pipeline      compile-time logic stages
 frame::snapshot<Payload>                  logic output for one frame
 fence_token / fence_timeline              generic completion tokens
+cooperative_task<Yield, Handler>          cancellable long-running coroutine
+atomic_shared_ptr<T>                      atomic shared ownership
 task_queue / this_thread                  render-thread lanes and role
 ```
 
 `render_core::frame` composes `logic_pipeline`, record stages, submission, and
 the serial `render_core::frame::pipeline_executor`. Runtime does not own a
 frame scheduler.
+
+### std::execution
+
+`cyberverse/runtime/execution.hpp` includes `<stdexec/execution.hpp>` and exposes
+`execution::handle`, `execution::scope_handle<T>`, `execution::scheduler`,
+`execution::strand`, the shared stop source, and the environment adaptor.
+Sender/receiver algorithms and cancellation remain in the stdexec layer;
+`execution::scheduler` is an explicit runtime wrapper around stdexec's thread
+pool, while frame timing and stage orchestration remain runtime primitives.
+
+`execution::handle` is a separate, non-owning observer for an operation whose
+lifetime is managed elsewhere. `create_handle_and_state()` returns a tuple of
+the handle and the shared `handle_state` the task must hold. The task reports
+progress with `handle_state::set_progress()` or `report_progress()`.
+`track(sender, state)` records success on value completion and failure for error
+or stopped completion while preserving the wrapped sender's completions.
+`track_spawnable(sender, state)` is the terminal variant for stdexec::spawn():
+it advertises only value and stopped completions and discards success values, so
+the operation remains fire-and-forget. A handle provides `done()` / `success()` /
+`failed()`, clamped `progress()`, `can_cancel()` / `cancel()`, `is_attached()`,
+and condition-variable-based `wait()` / `wait_timeout()`. Start or spawn the
+operation with `state->make_env(env)` so `cancel()` reaches its stop token. A
+default-constructed handle is empty: its queries return neutral values, and
+cancel/wait are no-ops. Handles never own operation state, scopes, or coroutine
+frames, so destroying a handle does not cancel or destroy the operation;
+cancellation itself is cooperative.
+
+`execution::scope_handle<T>` is the owning counterpart.
+`spawn_scope_handle(task, state, env)` spawns the task into an internal
+`stdexec::counting_scope`; the caller creates the shared `handle_state` first so
+the task can report progress. A `scope_handle` is movable, non-copyable, and
+default constructible; `is_attached()` reports whether it owns an operation.
+Destroying it requests stop on both the state and the scope, closes the scope,
+and joins the operation, so destruction can block until the task finishes.
+`result()` is available for non-void tasks after `success()`; error and stopped
+completions are reported as `failed()`. `env` supplies the task's start scheduler
+and usually its allocator. `spawn_scope_handle` wraps the task in
+`starts_on(env's start scheduler)` so it returns without executing the task
+inline. `state->make_env(env)` replaces the stop token while forwarding every
+other query, and the decayed environment is stored in the operation, so
+referenced schedulers must outlive it.
+
+`execution::scheduler` owns an explicit stdexec `static_thread_pool` and a
+counting scope. `default_scheduler()` returns the process-wide default instance.
+Call `init(scheduler_init_options{thread_count})` once before use; `submit()`
+starts arbitrary senders on the pool, discards their value/error/stopped
+completions, accepts a currently empty `schedule_options{}`, and returns an
+`std::error_code`. `close()` rejects new submissions, waits for every submitted
+task to finish, and then destroys the pool. The frame loop remains
+single-threaded; this scheduler is the explicit opt-in task thread pool rather
+than a hidden frame worker.
+
+`execution::strand` is a serial execution view over one scheduler and is created
+only by `scheduler::make_strand()`. Every submission is spawned into the
+scheduler's counting scope before `submit()` returns and waits for its
+predecessor, so tasks run one at a time in submission order and
+`scheduler::close()` waits for queued strand work as well. Completions are
+consumed exactly like `scheduler::submit()`; error and stopped completions open
+the next turn instead of breaking the chain. A strand does not guarantee thread
+affinity, and destroying it neither cancels nor waits for submitted tasks. A
+strand task must not block waiting for later work on the same strand, and the
+scheduler must outlive the strand.
 
 ### Time and pacing
 
@@ -116,6 +198,30 @@ struct game_logic {
 `fixed_step_scheduler`. `run()` reads the time domain's already-updated delta,
 runs fixed stages zero or more times, variable stages once, and calls
 `extract()` once.
+
+### Atomic shared ownership
+
+`atomic_shared_ptr<T>` wraps either the standard `atomic<shared_ptr>` feature or
+a portable fallback based on the atomic shared-pointer free functions. It
+provides load/store/exchange, strong and weak compare-exchange, implicit
+`shared_ptr` conversion, and assignment from `shared_ptr`. The holder is
+non-copyable and non-movable, matching `std::atomic`.
+
+### Cooperative tasks
+
+`cooperative_task<Yield>` wraps a long-running coroutine that yields between
+chunks. `resume(predicate)` advances until the predicate reports that the frame
+budget is exhausted, and `cancel()` resumes the coroutine to its `co_return`
+before destroying it. Only `co_yield` is allowed; any `co_await` is a contract
+violation. `co_yield cooperative_task_skip{value}` forces a suspension even when
+the budget predicate is false, and the next resume continues after it. The
+coroutine must check the `bool` returned by `co_yield`; a true value means
+cancellation was requested. The type is single-threaded and calls
+`std::terminate` on contract violations unless a custom violation handler is
+injected. The violation policy is a compile-time template parameter
+(`cooperative_task<Yield, ViolationHandler>`); the default is
+`terminate_on_violation`, while tests can inject a handler that records the
+violation and lets the task be destroyed safely.
 
 ### Fence and task utilities
 

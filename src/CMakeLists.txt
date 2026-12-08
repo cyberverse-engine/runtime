@@ -8,6 +8,17 @@ target_include_directories(cyberverse_runtime_static_lib PUBLIC "${CMAKE_CURRENT
 set(
   HEADER_FILES
   cyberverse/runtime.hpp
+  cyberverse/runtime/atomic_shared_ptr.hpp
+  cyberverse/runtime/cooperative_task.hpp
+  cyberverse/runtime/detail/cooperative_task_impl.hpp
+  cyberverse/runtime/execution.hpp
+  cyberverse/runtime/execution/detail/scheduler_impl.hpp
+  cyberverse/runtime/execution/detail/strand_impl.hpp
+  cyberverse/runtime/execution/handle.hpp
+  cyberverse/runtime/execution/scheduler.hpp
+  cyberverse/runtime/execution/scope_handle.hpp
+  cyberverse/runtime/execution/stop_source.hpp
+  cyberverse/runtime/execution/strand.hpp
   cyberverse/runtime/time_source.hpp
   cyberverse/runtime/frame/time_domain.hpp
   cyberverse/runtime/frame/time_domain_tree.hpp
@@ -36,6 +47,7 @@ set(
   cyberverse/runtime/frame/render_pacer.cpp
   cyberverse/runtime/frame/time_budget.cpp
   cyberverse/runtime/frame/stats.cpp
+  cyberverse/runtime/execution/scheduler.cpp
   cyberverse/runtime/this_thread.cpp
 )
 
@@ -45,4 +57,4 @@ target_sources(cyberverse_runtime_static_lib PRIVATE ${SOURCE_FILES})
 target_compile_features(cyberverse_runtime_static_lib PUBLIC cxx_std_23)
 
 find_package(Threads REQUIRED)
-target_link_libraries(cyberverse_runtime_static_lib PUBLIC Threads::Threads)
+target_link_libraries(cyberverse_runtime_static_lib PUBLIC Threads::Threads STDEXEC::stdexec)
