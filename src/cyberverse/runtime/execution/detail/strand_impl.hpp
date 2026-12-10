@@ -2,8 +2,8 @@
  * @file strand_impl.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Internal serial execution state for strand
- * @version 0.1
- * @date 2026-12-08
+ * @version 0.3
+ * @date 2026-12-10
  *
  * @copyright Copyright (c) 2026
  *
@@ -18,7 +18,13 @@
 #include <exec/static_thread_pool.hpp>
 #include <stdexec/execution.hpp>
 
+// scheduler.hpp defines schedule_options and error.hpp defines the execution
+// error symbols; both are needed below.
+#include "cyberverse/runtime/execution/error.hpp"
 #include "cyberverse/runtime/execution/scheduler.hpp"
+
+#include "cyberverse/runtime/execution/detail/scope_state.hpp"
+#include "cyberverse/runtime/execution/detail/stop_source.hpp"
 
 namespace cyberverse {
 namespace runtime {
@@ -227,15 +233,15 @@ template <stdexec::sender Sender>
 /**
  * @brief Serial execution state for one strand.
  *
- * The state only stores the tail gate of the submission chain. Every
- * submission is spawned into the scheduler's counting scope immediately, so
- * scheduler::close() waits for queued strand work as well. The chain itself is
+ * The state only stores the tail gate of the submission chain. Every submission
+ * is spawned into the owning scope state immediately, so the scope's
+ * close()/join() waits for queued strand work as well. The chain itself is
  * self-contained: gates are reference counted by the operations that use them,
  * so submitted tasks keep running even if the user destroys the strand.
  */
 class strand_impl {
 public:
-  explicit strand_impl(scheduler& target) noexcept : target_(target) {}
+  explicit strand_impl(scope_state& target) noexcept : target_(target) {}
 
   strand_impl(const strand_impl&) = delete;
   strand_impl& operator=(const strand_impl&) = delete;
@@ -263,8 +269,18 @@ public:
     try {
       auto previous = tail_;
       auto next = std::make_shared<strand_gate>();
-      const std::error_code result = target_.submit_with([&](exec::static_thread_pool::scheduler pool_scheduler) {
-        return make_serialized_step(std::move(previous), std::forward<Sender>(sender), pool_scheduler, next);
+      const std::error_code result = target_.submit_with([&](exec::static_thread_pool::scheduler pool_scheduler,
+                                                             auto& base_env,
+                                                             stdexec::inplace_stop_token scope_stop_token) {
+        // Install the scope stop token on the body only. The strand's own
+        // scheduling and gate machinery must not observe cancellation,
+        // otherwise a stopped step could fail to open the next gate. The body
+        // itself is wrapped before make_serialized_step() puts it behind its
+        // starts_on hop, so the body still starts and observes the token when
+        // its turn comes.
+        auto body = stdexec::write_env(std::forward<Sender>(sender), make_stop_env(base_env, scope_stop_token));
+        return stdexec::starts_on(pool_scheduler,
+                                  make_serialized_step(std::move(previous), std::move(body), pool_scheduler, next));
       });
       if (!result) {
         tail_ = std::move(next);
@@ -276,8 +292,8 @@ public:
   }
 
 private:
-  /** @brief Scheduler that owns the pool and tracks every spawned step. */
-  scheduler& target_;
+  /** @brief Scope that schedules and tracks every spawned step. */
+  scope_state& target_;
 
   /** @brief Serializes concurrent submissions. */
   std::mutex mutex_;

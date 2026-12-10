@@ -1,9 +1,9 @@
 /**
  * @file strand.hpp
  * @author simon2077s (simon2077s@gmail.com)
- * @brief Serial execution view over a scheduler's thread pool
- * @version 0.1
- * @date 2026-12-08
+ * @brief Serial execution view over a task scope
+ * @version 0.4
+ * @date 2026-12-10
  *
  * @copyright Copyright (c) 2026
  *
@@ -16,10 +16,12 @@
 
 #include <stdexec/execution.hpp>
 
+// scheduler.hpp defines schedule_options and error.hpp defines the execution
+// error symbols; both are needed below.
+#include "cyberverse/runtime/execution/error.hpp"
 #include "cyberverse/runtime/execution/scheduler.hpp"
 
-// strand_impl is a detail header that expects scheduler, schedule_options, and
-// make_error_code() to be visible.
+#include "cyberverse/runtime/execution/detail/scope_state.hpp"
 #include "cyberverse/runtime/execution/detail/strand_impl.hpp"
 
 namespace cyberverse {
@@ -27,36 +29,37 @@ namespace runtime {
 namespace execution {
 
 /**
- * @brief Serial execution view over one scheduler.
+ * @brief Serial execution view over one task scope.
  *
  * A strand accepts arbitrary senders and runs them one at a time in submission
  * order: a submission starts only after the previous submission has completed,
- * regardless of whether the previous one completed with a value, an error, or
- * a stop.
+ * regardless of whether the previous one completed with a value, an error, or a
+ * stop.
  *
- * Every accepted submission is spawned into the scheduler's counting scope
- * before submit() returns. scheduler::close() therefore waits for queued
- * strand work exactly like it waits for scheduler::submit() work; there is no
- * strand-level join. The submission chain is reference counted by its own
- * gates, so destroying the strand does not cancel or wait for submitted tasks.
+ * Every accepted submission is spawned into the owning scope state before
+ * submit() returns. For a strand created by scheduler::make_strand() that scope
+ * is the scheduler's root scope; for one created by task_scope::make_strand() it
+ * is that child scope. The owning scope's close()/join() therefore waits for
+ * queued strand work exactly like it waits for submit() work; there is no
+ * strand-level join.
  *
- * A strand is created only by scheduler::make_strand(); construction is
- * private, and the scheduler must outlive it.
+ * The strand holds a shared reference to the scope state, so it may outlive both
+ * the scheduler and the task_scope that created it. Once that scope is closed,
+ * submissions return `closed`; they never touch the released pool. Destroying
+ * the strand neither cancels nor waits for submitted tasks.
  *
- * submit() is fire-and-forget: value, error, and stopped completions are
- * consumed and no result or handle is returned. Use handle_state/scope_handle
- * inside the submitted work when observation or a result is required.
+ * A strand is created only by scheduler::make_strand() or
+ * task_scope::make_strand(); construction is private. A strand obtained from a
+ * moved-from task_scope rejects submissions with `invalid_argument`.
  *
  * The strand does not guarantee thread affinity; consecutive tasks may run on
- * different workers. A task running on a strand must not block waiting for
- * later work on the same strand (for example with sync_wait) or call
- * scheduler::close(), because that work can only start after the blocking task
- * finishes.
+ * different workers. A task running on a strand must not block waiting for later
+ * work on the same strand (for example with sync_wait) or close the owning
+ * scheduler, because that work can only start after the blocking task finishes.
  *
- * Destruction must not race a concurrent submit(); like the scheduler, the
- * strand is not safe to destroy while another thread is using it.
+ * Destruction must not race a concurrent submit().
  */
-class strand {
+class strand final {
 public:
   /** @brief Destroy the handle; submitted tasks keep running. */
   ~strand() = default;
@@ -69,33 +72,48 @@ public:
   /**
    * @brief Append an arbitrary sender to the strand's serial chain.
    *
-   * The sender is started on the owning scheduler's pool after every previously
+   * The sender is started on the owning scope's pool after every previously
    * accepted submission has completed, and its value/error/stopped completions
    * are consumed. A failed submission does not advance the chain.
    *
    * @param sender Sender to execute after the previously accepted submissions.
    * @param options Reserved scheduling preferences.
-   * @return Empty error code if the operation was spawned; not_initialized,
-   *         closed, or submit_failed otherwise.
+   * @return Empty error code if the operation was spawned; `closed`,
+   *         `submit_failed`, or `invalid_argument` otherwise.
    */
   template <stdexec::sender Sender>
   [[nodiscard]] std::error_code submit(Sender&& sender, schedule_options options = {}) {
+    if (!impl_) {
+      return make_error_code(scheduler_errc::invalid_argument);
+    }
     return impl_->submit(std::forward<Sender>(sender), options);
   }
 
 private:
   friend class scheduler;
+  friend class task_scope;
 
-  /** @brief Construct a strand bound to target; only the scheduler creates. */
-  explicit strand(scheduler& target);
+  /**
+   * @brief Bind to @p state; only the owning scheduler or task_scope creates a
+   *        strand.
+   *
+   * @param state Scope state kept alive for the strand's lifetime; may be null
+   *              for a moved-from task_scope, in which case submissions fail.
+   */
+  explicit strand(std::shared_ptr<detail::scope_state> state) noexcept;
 
-  /** @brief Serial chain state. */
+  /** @brief Keeps the owning scope state alive while the strand exists. */
+  std::shared_ptr<detail::scope_state> keep_alive_;
+
+  /** @brief Serial chain state bound to the scope. */
   std::unique_ptr<detail::strand_impl> impl_;
 };
 
-inline strand::strand(scheduler& target) : impl_(std::make_unique<detail::strand_impl>(target)) {}
-
-inline strand scheduler::make_strand() { return strand{ *this }; }
+inline strand::strand(std::shared_ptr<detail::scope_state> state) noexcept : keep_alive_(std::move(state)) {
+  if (keep_alive_) {
+    impl_ = std::make_unique<detail::strand_impl>(*keep_alive_);
+  }
+}
 
 } // namespace execution
 } // namespace runtime

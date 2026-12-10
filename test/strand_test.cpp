@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -12,6 +13,7 @@
 
 #include <stdexec/execution.hpp>
 
+#include "cyberverse/runtime/execution/error.hpp"
 #include "cyberverse/runtime/execution/strand.hpp"
 
 using cyberverse::runtime::execution::make_error_code;
@@ -34,15 +36,36 @@ void spin_until(const std::atomic<bool>& flag) {
   }
 }
 
+/**
+ * @brief Wait until the strand operation's stop token is requested.
+ *
+ * release lets a failing test unblock the task so close() can still finish.
+ */
+stdexec::task<void>
+wait_for_stop_task(std::atomic<bool>* started, std::atomic<bool>* observed, std::atomic<bool>* release) {
+  started->store(true);
+  const auto token = co_await stdexec::get_stop_token();
+  while (!token.stop_requested() && !release->load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{ 1 });
+  }
+  observed->store(token.stop_requested());
+  if (token.stop_requested()) {
+    co_yield stdexec::with_stopped{};
+  }
+  co_return;
+}
+
 } // namespace
 
-TEST_CASE("strand is created by the scheduler", "[runtime][strand]") {
+TEST_CASE("strand is created by an initialized scheduler", "[runtime][strand]") {
   scheduler instance;
-  auto serial = instance.make_strand();
 
-  CHECK(serial.submit(stdexec::just()) == make_error_code(scheduler_errc::not_initialized));
+  // Before init() every scheduler function except init() and the destructor
+  // throws; a strand cannot exist without a root scope.
+  CHECK_THROWS_AS((void)instance.make_strand(), std::system_error);
 
   REQUIRE_FALSE(instance.init(scheduler_init_options{ 1 }));
+  auto serial = instance.make_strand();
 
   std::atomic<int> count{ 0 };
   CHECK_FALSE(serial.submit(stdexec::just() | stdexec::then([&] {
@@ -51,6 +74,24 @@ TEST_CASE("strand is created by the scheduler", "[runtime][strand]") {
   CHECK_FALSE(instance.close());
 
   CHECK(count.load() == 1);
+}
+
+TEST_CASE("strand may outlive its scheduler", "[runtime][strand]") {
+  auto instance = std::make_unique<scheduler>();
+  REQUIRE_FALSE(instance->init(scheduler_init_options{ 1 }));
+  auto serial = instance->make_strand();
+
+  std::atomic<int> count{ 0 };
+  CHECK_FALSE(serial.submit(stdexec::just() | stdexec::then([&] {
+                              count.fetch_add(1);
+                            })));
+  REQUIRE_FALSE(instance->close());
+  CHECK(count.load() == 1);
+
+  // The strand keeps the root scope state alive; after the scheduler is gone,
+  // submissions are rejected and never touch the released pool.
+  instance.reset();
+  CHECK(serial.submit(stdexec::just()) == make_error_code(scheduler_errc::closed));
 }
 
 TEST_CASE("strand executes submissions in order", "[runtime][strand]") {
@@ -196,6 +237,42 @@ TEST_CASE("scheduler close waits for queued strand work", "[runtime][strand]") {
   CHECK(queued_executions.load() == 3);
 }
 
+TEST_CASE("scheduler close cancels strand work and advances the chain", "[runtime][strand]") {
+  scheduler instance;
+  REQUIRE_FALSE(instance.init(scheduler_init_options{ 1 }));
+  auto serial = instance.make_strand();
+
+  std::atomic<bool> started{ false };
+  std::atomic<bool> observed{ false };
+  std::atomic<bool> release{ false };
+  std::atomic<bool> ran_after{ false };
+
+  CHECK_FALSE(serial.submit(wait_for_stop_task(&started, &observed, &release)));
+  CHECK_FALSE(serial.submit(stdexec::just() | stdexec::then([&] {
+                              ran_after.store(true);
+                            })));
+  spin_until(started);
+
+  std::atomic<bool> close_finished{ false };
+  std::thread closer([&] {
+    (void)instance.close();
+    close_finished.store(true);
+  });
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{ 2 };
+  while (!close_finished.load() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{ 1 });
+  }
+  if (!close_finished.load()) {
+    release.store(true);
+  }
+  closer.join();
+
+  CHECK(close_finished.load());
+  CHECK(observed.load());
+  CHECK(ran_after.load());
+}
+
 TEST_CASE("strand rejects submissions after scheduler close", "[runtime][strand]") {
   scheduler instance;
   REQUIRE_FALSE(instance.init(scheduler_init_options{ 1 }));
@@ -207,24 +284,6 @@ TEST_CASE("strand rejects submissions after scheduler close", "[runtime][strand]
                         executions.fetch_add(1);
                       })) == make_error_code(scheduler_errc::closed));
   CHECK(executions.load() == 0);
-}
-
-TEST_CASE("failed strand submission does not break the chain", "[runtime][strand]") {
-  scheduler instance;
-  auto serial = instance.make_strand();
-
-  CHECK(serial.submit(stdexec::just()) == make_error_code(scheduler_errc::not_initialized));
-  REQUIRE_FALSE(instance.init(scheduler_init_options{ 2 }));
-
-  std::atomic<int> executions{ 0 };
-  for (int i = 0; i < 3; ++i) {
-    CHECK_FALSE(serial.submit(stdexec::just() | stdexec::then([&] {
-                                executions.fetch_add(1);
-                              })));
-  }
-  CHECK_FALSE(instance.close());
-
-  CHECK(executions.load() == 3);
 }
 
 TEST_CASE("strand accepts concurrent submissions", "[runtime][strand]") {

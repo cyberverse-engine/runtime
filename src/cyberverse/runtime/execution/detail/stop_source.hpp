@@ -1,8 +1,8 @@
 /**
- * @file stop_source.hpp
+ * @file detail/stop_source.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Shared-ownership stop source and stop-token environment adaptor
- * @version 0.1
+ * @version 0.2
  * @date 2026-12-06
  *
  * @copyright Copyright (c) 2026
@@ -100,14 +100,17 @@ private:
  * alive, which the tracked sender does for the operation.
  *
  * @tparam Env Inner environment type.
+ * @tparam Token Stop token type returned for get_stop_token queries. The
+ *               default is stdexec::inplace_stop_token; callers that need to
+ *               combine several sources can supply their own stoppable token.
  */
-template <typename Env>
+template <typename Env, typename Token = stdexec::inplace_stop_token>
 struct stop_env {
   /** @brief Environment whose non-stop queries are forwarded. */
   Env env;
 
   /** @brief Token returned for get_stop_token queries. */
-  stdexec::inplace_stop_token token;
+  Token token;
 
   /**
    * @brief Forward a query other than get_stop_token to the inner environment.
@@ -126,13 +129,14 @@ struct stop_env {
  * @brief Build a stop_env from an environment and a stop token.
  *
  * @tparam Env Environment type; references and cv qualifiers are decayed.
+ * @tparam Token Stop token type; references and cv qualifiers are decayed.
  * @param env Environment to wrap.
  * @param token Token returned for get_stop_token queries.
- * @return Environment adaptor owning a decayed copy of @p env.
+ * @return Environment adaptor owning decayed copies of @p env and @p token.
  */
-template <typename Env>
-[[nodiscard]] auto make_stop_env(Env&& env, stdexec::inplace_stop_token token) -> stop_env<std::decay_t<Env>> {
-  return stop_env<std::decay_t<Env>>{ std::forward<Env>(env), token };
+template <typename Env, typename Token>
+[[nodiscard]] auto make_stop_env(Env&& env, Token token) -> stop_env<std::decay_t<Env>, std::decay_t<Token>> {
+  return stop_env<std::decay_t<Env>, std::decay_t<Token>>{ std::forward<Env>(env), std::move(token) };
 }
 
 } // namespace execution

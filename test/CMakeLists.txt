@@ -15,9 +15,12 @@ add_executable(
   atomic_shared_ptr_test.cpp
   cooperative_task_test.cpp
   execution_test.cpp
+  execution_when_all_test.cpp
   handle_test.cpp
   scheduler_test.cpp
   scope_handle_test.cpp
+  task_scope_strand_test.cpp
+  task_scope_test.cpp
   strand_test.cpp
   fence_test.cpp
   fixed_step_scheduler_test.cpp

@@ -1,9 +1,9 @@
 /**
  * @file scope_handle.hpp
  * @author simon2077s (simon2077s@gmail.com)
- * @brief Owning scope handle for an stdexec task
- * @version 0.1
- * @date 2026-12-06
+ * @brief Owning scope handle for a typed stdexec task
+ * @version 0.3
+ * @date 2026-12-10
  *
  * @copyright Copyright (c) 2026
  *
@@ -12,7 +12,6 @@
 
 #include <chrono>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -28,38 +27,33 @@ namespace execution {
 namespace detail {
 
 /**
- * @brief Storage for a scope task's result value.
+ * @brief Construction seam for scope_handle.
  *
- * The completion chain writes the value before track_spawnable() publishes
- * success. A reader that first observes success() with acquire semantics may
- * therefore read the engaged optional without an additional lock.
- *
- * void tasks use the empty specialization; they have no result() API.
+ * scope_handle has no public owner-taking constructor so that every attached
+ * scope_handle is paired with the observer and counting scope created by
+ * spawn_scope_handle().
  */
-template <typename T>
-struct scope_result {
-  std::optional<T> value;
-};
-
-template <>
-struct scope_result<void> {};
-
-template <typename T>
+template <typename R, typename E>
 struct scope_handle_access;
 
 } // namespace detail
 
 /**
- * @brief Owning handle for one stdexec task.
+ * @brief Owning handle for one typed stdexec task.
  *
- * scope_handle combines a non-owning handle observer with ownership of an
+ * scope_handle combines a non-owning handle<R, E> observer with ownership of an
  * stdexec counting scope. The task is spawned into that scope, so destroying
  * the scope_handle requests cancellation, closes the scope, joins the
  * operation, and only then destroys the operation state.
  *
+ * The observation API is the same as for handle<R, E>: status() reports
+ * running followed by exactly one of success (value()/take_value()),
+ * error (error()/take_error()), or stopped. The result storage lives in the
+ * shared handle_state<R, E>, not in the scope_handle itself.
+ *
  * The task itself must not depend on the scope_handle. It receives the shared
  * handle_state and is driven entirely by the stdexec environment; the scope
- * handle only owns the operation and exposes its status and result.
+ * handle only owns the operation and exposes its status and payload.
  *
  * A scope_handle is movable and non-copyable. A default-constructed or
  * moved-from object is unattached: is_attached() is false and every observer
@@ -67,17 +61,18 @@ struct scope_handle_access;
  * the operation finishes; do not destroy a scope_handle from its own task
  * thread.
  *
- * @tparam T Task result type. T must be void or a non-reference,
- * move-constructible object type.
+ * @tparam R Task result type; void stores no result.
+ * @tparam E Task error type reported on failure; defaults to std::exception_ptr.
  */
-template <typename T>
+template <typename R = void, typename E = std::exception_ptr>
 class scope_handle {
-  static_assert(!std::is_reference_v<T>, "scope_handle<T> does not support reference values");
-  static_assert(std::is_void_v<T> || std::is_object_v<T>, "scope_handle<T> requires an object type");
-  static_assert(std::is_void_v<T> || std::is_move_constructible_v<T>,
-                "scope_handle<T> requires a move-constructible result type");
-
 public:
+  /** @brief Result type reported on success. */
+  using value_type = R;
+
+  /** @brief Error type reported on failure. */
+  using error_type = E;
+
   /** @brief Construct an unattached scope handle. */
   scope_handle() noexcept = default;
 
@@ -97,7 +92,6 @@ public:
     if (this != &other) {
       reset();
       observer_ = std::move(other.observer_);
-      result_ = std::move(other.result_);
       scope_ = std::move(other.scope_);
     }
     return *this;
@@ -111,14 +105,13 @@ public:
    */
   ~scope_handle() { reset(); }
 
-  /** @brief Whether a terminal outcome was reported; false when unattached. */
-  [[nodiscard]] bool done() const noexcept { return observer_.done(); }
-
-  /** @brief Whether successful completion was reported; false when unattached. */
-  [[nodiscard]] bool success() const noexcept { return observer_.success(); }
-
-  /** @brief Whether failed completion was reported; false when unattached. */
-  [[nodiscard]] bool failed() const noexcept { return observer_.failed(); }
+  /**
+   * @brief Current observation status; handle_status::unattached when empty.
+   *
+   * Same state machine as handle<R, E>. The owned operation reaches exactly one
+   * of success, error, or stopped; destruction does not change it.
+   */
+  [[nodiscard]] handle_status status() const noexcept { return observer_.status(); }
 
   /** @brief Last accepted progress in [0, 1]; 0 when unattached. */
   [[nodiscard]] float progress() const noexcept { return observer_.progress(); }
@@ -143,8 +136,13 @@ public:
     }
   }
 
-  /** @brief Block until the task reports a terminal outcome; no-op when unattached. */
-  void wait() const { observer_.wait(); }
+  /**
+   * @brief Block until the task reports a terminal outcome.
+   *
+   * @return true if this handle owns an operation and it reached a terminal
+   * outcome; false when unattached, which returns immediately.
+   */
+  [[nodiscard]] bool wait() const { return observer_.wait(); }
 
   /**
    * @brief Wait for a terminal outcome for at most @p timeout.
@@ -166,47 +164,61 @@ public:
   [[nodiscard]] bool is_attached() const noexcept { return scope_ != nullptr; }
 
   /**
-   * @brief Move the successful result out of the handle.
-   *
-   * Precondition: success() is true. This function is not available for
-   * scope_handle<void>. The optional remains engaged after the move, so a
-   * second call returns a moved-from value.
-   */
-  template <typename U = T>
-    requires(!std::is_void_v<U>)
-  [[nodiscard]] U&& result() noexcept {
-    return std::move(*result_->value);
-  }
-
-  /**
    * @brief Borrow the successful result.
    *
-   * Precondition: success() is true. This function is not available for
-   * scope_handle<void>. The reference remains valid while the shared result
-   * slot is alive; move-assigning or destroying the owning scope_handle
-   * releases it.
+   * @throws std::logic_error if the operation did not succeed or the result was
+   * already taken. This function is not available for scope_handle<void, E>.
+   * The reference remains valid while the shared result slot is alive;
+   * move-assigning or destroying the owning scope_handle releases it.
    */
-  template <typename U = T>
+  template <typename U = R>
     requires(!std::is_void_v<U>)
-  [[nodiscard]] const U& result() const noexcept {
-    return *result_->value;
+  [[nodiscard]] const U& value() const {
+    return observer_.value();
   }
 
-private:
-  friend struct detail::scope_handle_access<T>;
+  /**
+   * @brief Move the successful result out of the handle.
+   *
+   * @throws std::logic_error if the operation did not succeed or the result was
+   * already taken. This function is not available for scope_handle<void, E>.
+   * The shared result slot remains engaged, so other observers see a
+   * moved-from value afterwards.
+   */
+  template <typename U = R>
+    requires(!std::is_void_v<U>)
+  [[nodiscard]] U&& take_value() {
+    return observer_.take_value();
+  }
 
   /**
-   * @brief Attach to the state, result slot, and owning counting scope.
+   * @brief Borrow the error reported by a failed completion.
    *
-   * Precondition: all three arguments are non-null. Only
-   * spawn_scope_handle() reaches this constructor through the access seam.
+   * @throws std::logic_error if the operation did not fail with an error or the
+   * error was already taken. A stopped completion carries no error value.
    */
-  scope_handle(std::shared_ptr<handle_state> state,
-               std::shared_ptr<detail::scope_result<T>> result,
-               std::unique_ptr<stdexec::counting_scope> scope)
-      : observer_(detail::handle_access::make(std::move(state)))
-      , result_(std::move(result))
-      , scope_(std::move(scope)) {}
+  [[nodiscard]] const E& error() const { return observer_.error(); }
+
+  /**
+   * @brief Move the error out of a failed completion.
+   *
+   * @throws std::logic_error if the operation did not fail with an error or the
+   * error was already taken. The shared error slot remains engaged, so other
+   * observers see a moved-from value afterwards.
+   */
+  [[nodiscard]] E&& take_error() { return observer_.take_error(); }
+
+private:
+  friend struct detail::scope_handle_access<R, E>;
+
+  /**
+   * @brief Attach to the observer and owning counting scope.
+   *
+   * Precondition: both arguments are valid. Only spawn_scope_handle() reaches
+   * this constructor through the access seam.
+   */
+  scope_handle(handle<R, E> observer, std::unique_ptr<stdexec::counting_scope> scope) noexcept
+      : observer_(std::move(observer)), scope_(std::move(scope)) {}
 
   /**
    * @brief Cancel, close, and join the owned operation, then clear the handle.
@@ -216,8 +228,7 @@ private:
    */
   void reset() {
     if (!scope_) {
-      observer_ = handle{};
-      result_.reset();
+      observer_ = handle<R, E>{};
       return;
     }
 
@@ -226,15 +237,11 @@ private:
     (void)stdexec::sync_wait(scope_->join());
 
     scope_.reset();
-    result_.reset();
-    observer_ = handle{};
+    observer_ = handle<R, E>{};
   }
 
-  /** @brief Shared observation API. */
-  handle observer_;
-
-  /** @brief Shared result slot written by the completion chain. */
-  std::shared_ptr<detail::scope_result<T>> result_;
+  /** @brief Shared observation API and result/error access. */
+  handle<R, E> observer_;
 
   /** @brief Owns the spawned operation and provides join-on-destruction. */
   std::unique_ptr<stdexec::counting_scope> scope_;
@@ -242,12 +249,10 @@ private:
 
 namespace detail {
 
-template <typename T>
+template <typename R, typename E>
 struct scope_handle_access {
-  static scope_handle<T> make(std::shared_ptr<handle_state> state,
-                              std::shared_ptr<scope_result<T>> result,
-                              std::unique_ptr<stdexec::counting_scope> scope) {
-    return scope_handle<T>{ std::move(state), std::move(result), std::move(scope) };
+  static scope_handle<R, E> make(handle<R, E> observer, std::unique_ptr<stdexec::counting_scope> scope) {
+    return scope_handle<R, E>{ std::move(observer), std::move(scope) };
   }
 };
 
@@ -260,24 +265,28 @@ struct scope_handle_access {
  * progress, and observe cancellation. The state is shared by the task, the
  * returned observer, and the terminal sender; it must be non-null.
  *
- * The terminal sender records success on value completion and failure on error
- * or stopped completion. For non-void T, the result is captured before success
- * is published, so result() is valid after success() returns true.
+ * The task is wrapped in track_spawnable(), so success stores the result value
+ * in @p state before reporting success, error stores E and reports failure, and
+ * stopped reports stopped. The result is therefore readable through value()
+ * once status() reports handle_status::success.
  *
  * The task is wrapped in stdexec::starts_on(start_scheduler, task), so
  * spawn_scope_handle() returns without executing the task inline; the task
  * begins on the environment's start scheduler.
  *
- * A scope task should report progress only. The terminal status belongs to the
- * tracked sender; manually calling handle_state::set_success() before returning
- * can make success() visible before the result is captured, in which case
- * result() is not valid.
+ * A scope task should report progress only; the terminal status belongs to the
+ * tracked sender. Manually reporting a terminal outcome before returning can
+ * make a terminal status visible before the tracked sender finishes, and later
+ * tracked reports are then ignored.
  *
  * The returned scope_handle owns the counting scope. Its destructor requests
  * stop on both the state and the scope, closes the scope, and joins the
  * operation. The task itself never needs to know that the scope_handle exists.
  *
- * @tparam T Task result type.
+ * @tparam R Task result type; deduced from @p task.
+ * @tparam E Task error type; deduced from @p state and defaults to
+ * std::exception_ptr. E must be nothrow constructible from every error
+ * completion of the spawned operation.
  * @tparam Env Environment providing at least a start scheduler; usually also an
  * allocator. It is wrapped by state->make_env() so all other queries are
  * forwarded and the stop token is replaced with the handle's token.
@@ -289,32 +298,24 @@ struct scope_handle_access {
  * @return Attached scope handle.
  * @throws std::invalid_argument if @p state is null.
  */
-template <typename T, typename Env>
-[[nodiscard]] scope_handle<T>
-spawn_scope_handle(stdexec::task<T> task, std::shared_ptr<handle_state> state, Env&& env) {
+template <typename R, typename E, typename Env>
+[[nodiscard]] scope_handle<R, E>
+spawn_scope_handle(stdexec::task<R> task, std::shared_ptr<handle_state<R, E>> state, Env&& env) {
   if (!state) {
     throw std::invalid_argument("spawn_scope_handle requires a non-null handle_state");
   }
 
-  auto result = std::make_shared<detail::scope_result<T>>();
   auto scope = std::make_unique<stdexec::counting_scope>();
+  auto observer = detail::handle_access<R, E>::make(state);
   auto start_scheduler = stdexec::get_start_scheduler(env);
   auto stop_environment = state->make_env(std::forward<Env>(env));
 
-  if constexpr (std::is_void_v<T>) {
-    stdexec::spawn(track_spawnable(stdexec::starts_on(start_scheduler, std::move(task)), state),
-                   scope->get_token(),
-                   std::move(stop_environment));
-  } else {
-    auto capture = stdexec::then(stdexec::starts_on(start_scheduler, std::move(task)), [result](auto&&... values) {
-      static_assert(sizeof...(values) == 1, "scope_handle<T> expects one task value");
-      result->value.emplace(static_cast<decltype(values)&&>(values)...);
-    });
-    stdexec::spawn(track_spawnable(std::move(capture), state), scope->get_token(), std::move(stop_environment));
-  }
+  stdexec::spawn(track_spawnable(stdexec::starts_on(start_scheduler, std::move(task)), std::move(state)),
+                 scope->get_token(),
+                 std::move(stop_environment));
 
   scope->close();
-  return detail::scope_handle_access<T>::make(std::move(state), std::move(result), std::move(scope));
+  return detail::scope_handle_access<R, E>::make(std::move(observer), std::move(scope));
 }
 
 } // namespace execution

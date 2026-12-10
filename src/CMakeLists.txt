@@ -12,13 +12,20 @@ set(
   cyberverse/runtime/cooperative_task.hpp
   cyberverse/runtime/detail/cooperative_task_impl.hpp
   cyberverse/runtime/execution.hpp
+  cyberverse/runtime/execution/detail/handle_impl.hpp
+  cyberverse/runtime/execution/detail/scope_registry.hpp
+  cyberverse/runtime/execution/detail/scope_state.hpp
+  cyberverse/runtime/execution/detail/stop_source.hpp
+  cyberverse/runtime/execution/error.hpp
+  cyberverse/runtime/execution/detail/submit_core.hpp
   cyberverse/runtime/execution/detail/scheduler_impl.hpp
   cyberverse/runtime/execution/detail/strand_impl.hpp
   cyberverse/runtime/execution/handle.hpp
   cyberverse/runtime/execution/scheduler.hpp
+  cyberverse/runtime/execution/task_scope.hpp
   cyberverse/runtime/execution/scope_handle.hpp
-  cyberverse/runtime/execution/stop_source.hpp
   cyberverse/runtime/execution/strand.hpp
+  cyberverse/runtime/execution/when_all.hpp
   cyberverse/runtime/time_source.hpp
   cyberverse/runtime/frame/time_domain.hpp
   cyberverse/runtime/frame/time_domain_tree.hpp
@@ -47,7 +54,12 @@ set(
   cyberverse/runtime/frame/render_pacer.cpp
   cyberverse/runtime/frame/time_budget.cpp
   cyberverse/runtime/frame/stats.cpp
+  cyberverse/runtime/execution/error.cpp
   cyberverse/runtime/execution/scheduler.cpp
+  cyberverse/runtime/execution/detail/scheduler_impl.cpp
+  cyberverse/runtime/execution/detail/scope_registry.cpp
+  cyberverse/runtime/execution/detail/scope_state.cpp
+  cyberverse/runtime/execution/task_scope.cpp
   cyberverse/runtime/this_thread.cpp
 )
 

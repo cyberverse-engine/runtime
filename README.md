@@ -48,8 +48,8 @@ Public headers live under `src/cyberverse/runtime/` and are included through
 
 ```text
 time_source / steady_time_source          physical monotonic time
-runtime::execution::handle               non-owning progress/cancel observer
-runtime::execution::scope_handle         owning task handle with result
+runtime::execution::handle<R, E>         non-owning task observer with result/error
+runtime::execution::scope_handle<R, E>   owning task handle with result/error
 runtime::execution::scheduler            explicit stdexec thread pool
 runtime::execution::strand               serial FIFO view over the pool
 frame::time_domain_tree                   logical pause/time-scale hierarchy
@@ -72,64 +72,158 @@ frame scheduler.
 ### std::execution
 
 `cyberverse/runtime/execution.hpp` includes `<stdexec/execution.hpp>` and exposes
-`execution::handle`, `execution::scope_handle<T>`, `execution::scheduler`,
-`execution::strand`, the shared stop source, and the environment adaptor.
-Sender/receiver algorithms and cancellation remain in the stdexec layer;
-`execution::scheduler` is an explicit runtime wrapper around stdexec's thread
-pool, while frame timing and stage orchestration remain runtime primitives.
+`execution::handle<R, E>`, `execution::scope_handle<R, E>`,
+`execution::scheduler`, `execution::strand`, the shared stop source, and the
+environment adaptor. Sender/receiver algorithms and cancellation remain in the
+stdexec layer; `execution::scheduler` is an explicit runtime wrapper around
+stdexec's thread pool, while frame timing and stage orchestration remain
+runtime primitives.
 
-`execution::handle` is a separate, non-owning observer for an operation whose
-lifetime is managed elsewhere. `create_handle_and_state()` returns a tuple of
-the handle and the shared `handle_state` the task must hold. The task reports
-progress with `handle_state::set_progress()` or `report_progress()`.
-`track(sender, state)` records success on value completion and failure for error
-or stopped completion while preserving the wrapped sender's completions.
-`track_spawnable(sender, state)` is the terminal variant for stdexec::spawn():
-it advertises only value and stopped completions and discards success values, so
-the operation remains fire-and-forget. A handle provides `done()` / `success()` /
-`failed()`, clamped `progress()`, `can_cancel()` / `cancel()`, `is_attached()`,
-and condition-variable-based `wait()` / `wait_timeout()`. Start or spawn the
-operation with `state->make_env(env)` so `cancel()` reaches its stop token. A
-default-constructed handle is empty: its queries return neutral values, and
-cancel/wait are no-ops. Handles never own operation state, scopes, or coroutine
-frames, so destroying a handle does not cancel or destroy the operation;
-cancellation itself is cooperative.
+`execution::handle<R = void, E = std::exception_ptr>` is a separate, non-owning
+observer for an operation whose lifetime is managed elsewhere. `R` is the value
+stored on success and `E` the error stored on failure; the `handle<void, E>`
+partial specialization drops the value accessors. `status()` returns a
+`handle_status`: `running`, then exactly one of `success` (result available from
+`value()` / `take_value()`), `error` (error available from `error()` /
+`take_error()`), or `stopped` (a cancelled or stopped completion, no payload).
+Empty handles report `unattached`. Switch on `status()` without a default branch
+so a new value becomes a compile-time diagnostic. The payload accessors throw
+`std::logic_error` when the handle is empty, the status does not match, or the
+payload was already taken.
 
-`execution::scope_handle<T>` is the owning counterpart.
+`create_handle_and_state<R, E>()` returns a tuple of the handle and the shared
+typed `handle_state<R, E>` the task must hold. The task reports progress with
+`handle_state::set_progress()` or `report_progress()` and its terminal outcome
+with `set_value()` / `set_error()` / `set_stopped()`, or through the
+`report_value()` / `report_error()` / `report_stopped()` senders.
+`track(sender, state)` records the outcome while preserving the wrapped sender's
+completions: it copies the success value and the error into the state, so R and
+E must be nothrow copy constructible. `track_spawnable(sender, state)` is the
+terminal variant for stdexec::spawn(): it advertises only value and stopped
+completions, moves the success value and the error into the state, and turns an
+error completion into a stopped completion downstream, so the operation remains
+fire-and-forget. `track_mapped<Map>(sender, state)` is the terminal variant with
+a compile-time mapping policy: `Map::from_value()` converts a value completion
+into `std::expected<R, E>` (engaged stores the result, unengaged stores the
+error), and `Map::from_error()` converts an error completion into `E`. This is
+how a coroutine that returns `std::expected` reports its domain error through
+`error()` instead of nesting it inside `R`. A handle also provides clamped
+`progress()`, `can_cancel()` / `cancel()`, `is_attached()`, and
+condition-variable-based `wait()` / `wait_timeout()`; `wait()` returns whether a
+real operation was observed, and `false` means the handle was empty. Start or
+spawn the operation with `state->make_env(env)` so `cancel()` reaches its stop
+token. A default-constructed handle is empty: `status()` is `unattached`,
+`progress()` is 0, `cancel()` is a no-op, `wait()` returns false immediately,
+and the payload accessors throw. Handles never own operation state, scopes, or
+coroutine frames, so destroying a handle does not cancel or destroy the
+operation; cancellation itself is cooperative, and
+`handle_state::stop_requested()` is the task-side check to skip work that was
+already cancelled.
+
+`execution::scope_handle<R, E>` is the owning counterpart.
 `spawn_scope_handle(task, state, env)` spawns the task into an internal
-`stdexec::counting_scope`; the caller creates the shared `handle_state` first so
-the task can report progress. A `scope_handle` is movable, non-copyable, and
-default constructible; `is_attached()` reports whether it owns an operation.
-Destroying it requests stop on both the state and the scope, closes the scope,
-and joins the operation, so destruction can block until the task finishes.
-`result()` is available for non-void tasks after `success()`; error and stopped
-completions are reported as `failed()`. `env` supplies the task's start scheduler
-and usually its allocator. `spawn_scope_handle` wraps the task in
-`starts_on(env's start scheduler)` so it returns without executing the task
-inline. `state->make_env(env)` replaces the stop token while forwarding every
-other query, and the decayed environment is stored in the operation, so
-referenced schedulers must outlive it.
+`stdexec::counting_scope`; the caller creates the shared `handle_state<R, E>`
+first so the task can report progress. A `scope_handle` is movable,
+non-copyable, and default constructible; `is_attached()` reports whether it owns
+an operation. It exposes the same observation API as its internal handle,
+including `status()`, `value()` / `take_value()` for non-void results, and
+`error()` / `take_error()` on failure. Destroying it requests stop on both the state and the
+scope, closes the scope, and joins the operation, so destruction can block until
+the task finishes. `env` supplies the task's start scheduler and usually its
+allocator. `spawn_scope_handle` wraps the task in `starts_on(env's start
+scheduler)` so it returns without executing the task inline.
+`state->make_env(env)` replaces the stop token while forwarding every other
+query, and the decayed environment is stored in the operation, so referenced
+schedulers must outlive it.
 
-`execution::scheduler` owns an explicit stdexec `static_thread_pool` and a
-counting scope. `default_scheduler()` returns the process-wide default instance.
-Call `init(scheduler_init_options{thread_count})` once before use; `submit()`
-starts arbitrary senders on the pool, discards their value/error/stopped
-completions, accepts a currently empty `schedule_options{}`, and returns an
-`std::error_code`. `close()` rejects new submissions, waits for every submitted
-task to finish, and then destroys the pool. The frame loop remains
-single-threaded; this scheduler is the explicit opt-in task thread pool rather
-than a hidden frame worker.
+`execution::scheduler` owns an explicit stdexec `static_thread_pool`, a
+counting scope, and a scheduler-wide stop source. `default_scheduler()` returns
+the process-wide default instance. Call
+`init(scheduler_init_options{thread_count})` once before use.
 
-`execution::strand` is a serial execution view over one scheduler and is created
-only by `scheduler::make_strand()`. Every submission is spawned into the
-scheduler's counting scope before `submit()` returns and waits for its
-predecessor, so tasks run one at a time in submission order and
-`scheduler::close()` waits for queued strand work as well. Completions are
-consumed exactly like `scheduler::submit()`; error and stopped completions open
-the next turn instead of breaking the chain. A strand does not guarantee thread
-affinity, and destroying it neither cancels nor waits for submitted tasks. A
-strand task must not block waiting for later work on the same strand, and the
-scheduler must outlive the strand.
+`submit(sender, schedule_options{})` starts an arbitrary sender on the pool,
+discards its value/error/stopped completions, and returns an `std::error_code`.
+`submit(sender, state, schedule_options{})` wraps the sender in
+`track_spawnable()`, stores the terminal outcome in the shared
+`handle_state<R, E>`, and installs a fused scheduler-wide/per-task stop token in
+the operation environment. The caller creates the state with
+`create_handle_and_state()` and uses the returned `handle` for the result,
+`wait()`, and `handle::cancel()`. A null state returns
+`scheduler_errc::invalid_argument`; a failed submission never completes the
+state, so check the error code before waiting.
+
+`submit_tracked<R, E>(sender, schedule_options{})` is the convenience form: it
+creates the state internally and returns
+`std::expected<handle<R, E>, std::error_code>`. `R` defaults to `void`, which
+discards value completions; pass it explicitly (for example
+`submit_tracked<int>(task)`) to read the result. `E` defaults to
+`std::exception_ptr`. The returned handle supports `wait()` and `cancel()`;
+progress reporting needs the state-taking `submit` form. A submission error
+returns `std::unexpected` and no handle.
+
+`submit_mapped<Map>(sender, schedule_options{})` is the mapped convenience
+form: it creates a `handle<Map::value_type, Map::error_type>` internally and
+returns `std::expected<handle<...>, std::error_code>`. The terminal sender is
+built with `track_mapped<Map>()`, so a value completion becomes a success or an
+`error()` payload according to `Map::from_value()`, and an error completion
+becomes `Map::error_type` through `Map::from_error()`. It installs the same
+fused scheduler-wide/per-task stop token as `submit_tracked()`, so per-task
+cancellation works, and reports the same submission errors. `Map` must define
+`value_type`, `error_type`, and noexcept `from_value()` / `from_error()`
+functions that accept every completion of the sender.
+
+Before a successful `init()`, every scheduler function except `init()` and the
+destructor throws `std::system_error` carrying
+`scheduler_errc::not_initialized`; the destructor is a no-op when the scheduler
+was never initialized. `scheduler_errc`, `scheduler_error_category()`, and
+`make_error_code()` live in `execution/error.hpp`, which scheduler, task_scope,
+and strand all share.
+
+After `init()`, the scheduler owns one root `task_scope` and forwards every
+submission and `make_strand()` to it. `close()` rejects new submissions, then
+drains the scope registry uniformly: the root and every child scope created by
+`make_scope()` are cancelled, closed, and joined, and only then is the pool
+destroyed. Operations that ignore `get_stop_token()` still run to completion, so
+a non-cooperative task can keep `close()` blocked. The scheduler's own
+scheduling hop is not cancelled, so queued operations are still started and can
+observe the request rather than being dropped before they run. After close
+begins, `submit()`, `submit_tracked()`, `submit_mapped()`, strand submissions,
+and `init()` return `closed`. The frame loop remains single-threaded; this
+scheduler is the explicit opt-in task thread pool rather than a hidden frame
+worker.
+
+`make_scope()` creates an `execution::task_scope`: a child owner bound to the
+same pool. It exists only while the scheduler is initialized, and it carries its
+own counting scope and stop source. A `task_scope` mirrors the scheduler's
+submission surface — `submit()`, `submit(state)`, `submit_tracked()`,
+`submit_mapped()` — with one difference: work submitted through the scope is
+owned by the scope, so `task_scope::close()`/`join()` wait for it and
+`task_scope::request_stop()` cancels it. The scope's destructor cancels and
+joins everything it accepted. `task_scope::scheduler()` exposes a copyable,
+non-owning `pool_scheduler` handle (an alias for the pool's stdexec scheduler)
+for composing work inside the scope; it returns `std::nullopt` once the scope or
+its owner begins closing.
+
+Child scopes are flat and scheduler-owned: `scheduler::close()` requests stop on
+every live scope, closes it, and joins it before releasing the pool, so a
+manager-style owner no longer has to be destroyed before the scheduler. A scope
+may outlive the scheduler object; afterwards its submissions return `closed` and
+`scheduler()` is `std::nullopt`.
+
+`execution::strand` is the single serial execution view. It is created by
+`scheduler::make_strand()` (bound to the scheduler's root scope) or by
+`task_scope::make_strand()` (bound to that child scope). Every submission is
+spawned into the owning scope before `submit()` returns and waits for its
+predecessor, so tasks run one at a time in submission order and the owning
+scope's `close()`/`join()` waits for queued strand work. The scope stop token is
+installed on the submitted body only, not on the serialization gate, so a
+cancelled body still completes its step and opens the next turn instead of
+breaking the chain. Completions are consumed exactly like `scheduler::submit()`;
+error and stopped completions open the next turn. The strand keeps its scope
+state alive, so it may outlive the scheduler or task_scope that created it;
+submissions after that scope closes return `closed`. A strand does not guarantee
+thread affinity, and destroying it neither cancels nor waits for submitted
+tasks. A strand task must not block waiting for later work on the same strand.
 
 ### Time and pacing
 
