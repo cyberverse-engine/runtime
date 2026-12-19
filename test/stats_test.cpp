@@ -47,6 +47,33 @@ TEST_CASE("stats starts empty", "[runtime][stats]") {
   CHECK(stats.budget() == Approx(1.0 / 60.0));
 }
 
+TEST_CASE("stats tracks record/submit work separately from the legacy aggregate", "[runtime][stats]") {
+  stats collector(0.5, 0.020);
+  collector.record_frame(sample{
+      .frame_time = 0.020,
+      .record_submit_present_time = 0.010,
+      .record_submit_time = 0.004,
+  });
+
+  CHECK(collector.smoothed_record_submit_present_time() == Approx(0.010));
+  CHECK(collector.smoothed_record_submit_time() == Approx(0.004));
+  CHECK(collector.record_submit_present_utilization() == Approx(0.5));
+  CHECK(collector.record_submit_utilization() == Approx(0.2));
+
+  collector.record_frame(sample{
+      .frame_time = 0.020,
+      .record_submit_present_time = 0.020,
+      .record_submit_time = 0.016,
+  });
+  CHECK(collector.smoothed_record_submit_present_time() == Approx(0.015));
+  CHECK(collector.smoothed_record_submit_time() == Approx(0.010));
+  CHECK(collector.record_submit_utilization() == Approx(0.5));
+
+  collector.reset();
+  CHECK(collector.smoothed_record_submit_time() == Approx(0.0));
+  CHECK(collector.record_submit_utilization() == Approx(0.0));
+}
+
 TEST_CASE("stats initializes the EMA from the first sample", "[runtime][stats]") {
   stats stats(0.5, 1.0);
   stats.record_frame(make_sample(0.020, 0.004, 0.006, 2, 0.002));

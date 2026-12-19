@@ -5,17 +5,20 @@
 #include <cmath>
 #include <limits>
 #include <memory>
-#include <stdexcept>
 
 #include "cyberverse/runtime/frame/time_domain.hpp"
+#include "cyberverse/runtime/frame/time_domain_tree.hpp"
 
 using Catch::Approx;
+using cyberverse::runtime::frame::make_time_domain;
 using cyberverse::runtime::frame::time_domain;
+using cyberverse::runtime::frame::time_domain_tree;
 
 TEST_CASE("time_domain starts at full speed", "[runtime][time-domain]") {
-  auto node = std::make_shared<time_domain>("game");
+  time_domain_tree owner;
+  auto node = owner.root();
 
-  CHECK(node->name() == "game");
+  CHECK(node->is_root());
   CHECK_FALSE(node->is_paused_locally());
   CHECK_FALSE(node->is_paused());
   CHECK(node->local_time_scale() == Approx(1.0));
@@ -25,7 +28,8 @@ TEST_CASE("time_domain starts at full speed", "[runtime][time-domain]") {
 }
 
 TEST_CASE("time_domain advances delta and total time", "[runtime][time-domain]") {
-  auto node = std::make_shared<time_domain>("game");
+  time_domain_tree owner;
+  auto node = owner.root();
 
   node->update(0.25);
   CHECK(node->delta() == Approx(0.25));
@@ -37,7 +41,8 @@ TEST_CASE("time_domain advances delta and total time", "[runtime][time-domain]")
 }
 
 TEST_CASE("time_domain pause freezes delta and total time", "[runtime][time-domain]") {
-  auto node = std::make_shared<time_domain>("game");
+  time_domain_tree owner;
+  auto node = owner.root();
 
   node->update(0.25);
   node->set_paused(true);
@@ -55,7 +60,8 @@ TEST_CASE("time_domain pause freezes delta and total time", "[runtime][time-doma
 }
 
 TEST_CASE("time_domain time scale is clamped and scaled", "[runtime][time-domain]") {
-  auto node = std::make_shared<time_domain>("slow");
+  time_domain_tree owner;
+  auto node = owner.root();
 
   node->set_time_scale(2.5);
   CHECK(node->local_time_scale() == Approx(2.5));
@@ -75,7 +81,8 @@ TEST_CASE("time_domain time scale is clamped and scaled", "[runtime][time-domain
 }
 
 TEST_CASE("time_domain ignores invalid real deltas", "[runtime][time-domain]") {
-  auto node = std::make_shared<time_domain>("game");
+  time_domain_tree owner;
+  auto node = owner.root();
   node->update(0.25);
 
   node->update(-1.0);
@@ -87,25 +94,27 @@ TEST_CASE("time_domain ignores invalid real deltas", "[runtime][time-domain]") {
   CHECK(node->total_time() == Approx(0.25));
 }
 
-TEST_CASE("time_domain inherits ancestor pause and time scale", "[runtime][time-domain]") {
-  auto root = std::make_shared<time_domain>("root");
-  auto& game = root->ensure("game");
-  auto& ui = root->ensure("ui");
+TEST_CASE("time_domain children inherit ancestor pause and time scale", "[runtime][time-domain]") {
+  time_domain_tree owner;
+  auto root = owner.root();
+  auto game = make_time_domain(*root);
+  auto ui = make_time_domain(*root);
 
   root->set_time_scale(0.5);
   game->set_time_scale(0.5);
 
+  CHECK_FALSE(game->is_root());
   CHECK(game->effective_time_scale() == Approx(0.25));
   CHECK(ui->effective_time_scale() == Approx(0.5));
 
-  root->update(1.0);
+  owner.update(1.0);
   CHECK(root->delta() == Approx(0.5));
   CHECK(game->delta() == Approx(0.25));
   CHECK(ui->delta() == Approx(0.5));
 
   const double game_total = game->total_time();
   root->set_paused(true);
-  root->update(1.0);
+  owner.update(1.0);
   CHECK(root->delta() == Approx(0.0));
   CHECK(game->delta() == Approx(0.0));
   CHECK(ui->delta() == Approx(0.0));
@@ -113,51 +122,76 @@ TEST_CASE("time_domain inherits ancestor pause and time scale", "[runtime][time-
 }
 
 TEST_CASE("time_domain sibling clocks stay independent", "[runtime][time-domain]") {
-  auto root = std::make_shared<time_domain>("root");
-  auto& game = root->ensure("game");
-  auto& ui = root->ensure("ui");
+  time_domain_tree owner;
+  auto root = owner.root();
+  auto game = make_time_domain(*root);
+  auto ui = make_time_domain(*root);
 
   game->set_paused(true);
-  root->update(0.5);
+  owner.update(0.5);
 
   CHECK(game->delta() == Approx(0.0));
   CHECK(ui->delta() == Approx(0.5));
 }
 
-TEST_CASE("time_domain ensure contains erase and clear", "[runtime][time-domain]") {
-  auto root = std::make_shared<time_domain>("root");
+TEST_CASE("time_domain grandchild inherits through its parent", "[runtime][time-domain]") {
+  time_domain_tree owner;
+  auto root = owner.root();
+  auto gameplay = make_time_domain(*root);
+  auto combat = make_time_domain(*gameplay);
 
-  auto& game = root->ensure("game");
-  CHECK(root->contains("game"));
-  CHECK(root->ensure("game") == game);
-  CHECK_THROWS_AS(root->ensure(""), std::invalid_argument);
-  CHECK_THROWS_AS(root->ensure("a/b"), std::invalid_argument);
+  gameplay->set_time_scale(0.5);
+  gameplay->set_paused(true);
+  owner.update(1.0);
 
-  root->ensure("ui");
-  CHECK(root->contains("ui"));
-  CHECK_FALSE(root->contains("missing"));
-
-  root->erase("game");
-  CHECK_FALSE(root->contains("game"));
-  CHECK(root->contains("ui"));
-
-  root->clear();
-  CHECK_FALSE(root->contains("ui"));
+  CHECK(combat->effective_time_scale() == Approx(0.5));
+  CHECK(combat->is_paused());
+  CHECK(combat->delta() == Approx(0.0));
 }
 
-TEST_CASE("time_domain detached child stops inheriting", "[runtime][time-domain]") {
-  auto root = std::make_shared<time_domain>("root");
-  auto child = root->ensure("child");
+TEST_CASE("time_domain advance touches one node while advance_subtree follows children", "[runtime][time-domain]") {
+  time_domain_tree owner;
+  auto root = owner.root();
+  auto child = make_time_domain(*root);
 
-  root->set_paused(true);
-  root->update(1.0);
+  root->advance(1.0);
+  CHECK(root->delta() == Approx(1.0));
   CHECK(child->delta() == Approx(0.0));
 
-  root->erase("child");
-  root->set_paused(false);
-  root->set_time_scale(2.0);
+  root->advance_subtree(0.25);
+  CHECK(root->delta() == Approx(0.25));
+  CHECK(child->delta() == Approx(0.25));
+}
 
-  child->update(1.0);
-  CHECK(child->delta() == Approx(1.0));
-  CHECK(child->effective_time_scale() == Approx(1.0));
+TEST_CASE("time_domain parent weakly observes children and child keeps its parent alive", "[runtime][time-domain]") {
+  std::weak_ptr<time_domain> parent_weak;
+  std::weak_ptr<time_domain> child_weak;
+
+  {
+    time_domain_tree owner;
+    auto child = make_time_domain(*owner.root());
+    parent_weak = owner.root();
+    child_weak = child;
+
+    child.reset();
+    CHECK(child_weak.expired());
+    CHECK_FALSE(parent_weak.expired());
+    // Pruning the expired weak child entry during traversal is safe.
+    owner.root()->advance_subtree(0.1);
+  }
+
+  CHECK(parent_weak.expired());
+
+  std::shared_ptr<time_domain> child;
+  {
+    auto owner = std::make_unique<time_domain_tree>();
+    parent_weak = owner->root();
+    child = make_time_domain(*owner->root());
+  }
+
+  // The live child keeps its root parent alive after the tree owner is gone.
+  CHECK_FALSE(parent_weak.expired());
+  CHECK_FALSE(child->is_root());
+  child.reset();
+  CHECK(parent_weak.expired());
 }

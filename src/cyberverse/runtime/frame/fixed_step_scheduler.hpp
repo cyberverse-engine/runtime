@@ -1,7 +1,7 @@
 /**
  * @file fixed_step_scheduler.hpp
  * @author simon2077s (simon2077s@gmail.com)
- * @brief Fixed-step accumulator for one logic pipeline
+ * @brief Fixed-step accumulator for one logic module
  * @version 0.2
  * @date 2026-11-16
  *
@@ -47,10 +47,10 @@ struct fixed_step_result {
 };
 
 /**
- * @brief Independent fixed-step accumulator for one logic pipeline.
+ * @brief Independent fixed-step accumulator for one logic module.
  *
  * The scheduler owns only an accumulator and a normalized configuration. It
- * has no clock and no thread affinity: the logic pipeline supplies the
+ * has no clock and no thread affinity: logic_runtime supplies the
  * effective time-domain delta on every step. It intentionally contains no render
  * pacing or presentation logic.
  */

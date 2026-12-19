@@ -26,19 +26,21 @@ set(
   cyberverse/runtime/execution/scope_handle.hpp
   cyberverse/runtime/execution/strand.hpp
   cyberverse/runtime/execution/when_all.hpp
+  cyberverse/runtime/logic_frame_context.hpp
+  cyberverse/runtime/logic_module.hpp
+  cyberverse/runtime/logic_runtime.hpp
   cyberverse/runtime/time_source.hpp
   cyberverse/runtime/frame/time_domain.hpp
   cyberverse/runtime/frame/time_domain_tree.hpp
+  cyberverse/runtime/frame/detail/time_domain_access.hpp
+  cyberverse/runtime/frame/frame_coordinator.hpp
+  cyberverse/runtime/frame/logic_pacer.hpp
   cyberverse/runtime/frame/time_budget.hpp
   cyberverse/runtime/fence.hpp
   cyberverse/runtime/frame/fixed_step_scheduler.hpp
   cyberverse/runtime/frame/render_pacer.hpp
   cyberverse/runtime/frame/stats.hpp
   cyberverse/runtime/frame/stage_timing.hpp
-  cyberverse/runtime/frame/logic_pipeline.hpp
-  cyberverse/runtime/frame/logic_stage.hpp
-  cyberverse/runtime/frame/snapshot.hpp
-  cyberverse/runtime/frame/detail/logic_pipeline_impl.hpp
   cyberverse/runtime/frame/detail/timing.hpp
   cyberverse/runtime/task_queue.hpp
   cyberverse/runtime/this_thread.hpp
@@ -47,6 +49,8 @@ set(
 set(
   SOURCE_FILES
   cyberverse/runtime/time_source.cpp
+  cyberverse/runtime/frame/frame_coordinator.cpp
+  cyberverse/runtime/frame/logic_pacer.cpp
   cyberverse/runtime/frame/time_domain.cpp
   cyberverse/runtime/frame/time_domain_tree.cpp
   cyberverse/runtime/fence.cpp
@@ -60,6 +64,8 @@ set(
   cyberverse/runtime/execution/detail/scope_registry.cpp
   cyberverse/runtime/execution/detail/scope_state.cpp
   cyberverse/runtime/execution/task_scope.cpp
+  cyberverse/runtime/logic_module.cpp
+  cyberverse/runtime/logic_runtime.cpp
   cyberverse/runtime/this_thread.cpp
 )
 

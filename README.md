@@ -2,12 +2,14 @@
 
 `runtime` is the portable frame runtime of Cyberverse Engine. It owns physical
 time sources, hierarchical logical time domains, fixed-step advancement, render
-pacing, frame and per-stage statistics, the compile-time logic pipeline, fence
-tokens, and the render-thread-aware task queue.
+pacing, logic pacing, frame and per-stage statistics, fence tokens, the
+render-thread-aware task queue, the generic frame coordinator, and the
+application-owned logic execution domain.
 
-Recording, submission, presentation, and the serial frame executor live in
-`render_core::frame`. `runtime` does not depend on DiligentEngine, `platform/`,
-render-core, or scene types.
+Recording, submission, presentation, and the old serial `pipeline_executor`
+live in `render_core::frame`. `runtime` reaches renderer types only through
+callbacks supplied by the engine layer. It does not depend on DiligentEngine,
+`platform/`, render-core, or scene types.
 
 ## Dependencies
 
@@ -52,22 +54,29 @@ runtime::execution::handle<R, E>         non-owning task observer with result/er
 runtime::execution::scope_handle<R, E>   owning task handle with result/error
 runtime::execution::scheduler            explicit stdexec thread pool
 runtime::execution::strand               serial FIFO view over the pool
-frame::time_domain_tree                   logical pause/time-scale hierarchy
+logic_runtime / logic_module             logic execution domain and lifecycle groups
+logic_frame_context                      per-callback scheduling facts
+frame::frame_coordinator / frame_runner  serial/parallel frame runner coordination
+frame::time_domain / make_time_domain    logical pause/time-scale tree
+frame::time_domain_tree                  legacy root owner for old pipelines
 frame::fixed_step_scheduler               fixed-step accumulator
+frame::logic_pacer                        fixed-rate outer logic-frame pacing
 frame::render_pacer                       render-rate pacing and adaptation
 frame::stats                              frame and per-stage statistics
 frame::time_budget                        read-only remaining-time view
-logic_stage (CRTP) -> logic_pipeline      compile-time logic stages
-frame::snapshot<Payload>                  logic output for one frame
 fence_token / fence_timeline              generic completion tokens
 cooperative_task<Yield, Handler>          cancellable long-running coroutine
 atomic_shared_ptr<T>                      atomic shared ownership
 task_queue / this_thread                  render-thread lanes and role
 ```
 
-`render_core::frame` composes `logic_pipeline`, record stages, submission, and
-the serial `render_core::frame::pipeline_executor`. Runtime does not own a
-frame scheduler.
+`logic_runtime` is the runtime-owned logic execution domain. Callers create
+lifecycle-scoped `logic_module` objects, register fixed, variable, and finalize
+callbacks; each module automatically owns a private `time_domain`. The runtime
+does not know the types or state captured by those callbacks. The legacy
+`render_core::frame::pipeline_executor` remains in render-core until the P2
+renderer migration; render-core's record, submission, and presentation types
+do not enter runtime's public frame headers.
 
 ### std::execution
 
@@ -230,68 +239,109 @@ tasks. A strand task must not block waiting for later work on the same strand.
 - `time_source` is the physical monotonic seam. `steady_time_source` uses
   `std::chrono::steady_clock` and `std::this_thread::sleep_until`.
 - `frame::time_domain` applies local pause and time scale and inherits both from
-  its ancestors. `frame::time_domain_tree` updates the hierarchy once per frame.
+  its ancestors. A logic_runtime owns the root; each module owns an automatic
+  child and further children are created with `make_time_domain(parent)`.
+  Children strongly reference their parent; parents weakly observe children.
+  Named lookup and path APIs are gone.
+  `frame::time_domain_tree` is retained only as a minimal root owner for old
+  callers that only need a root and its compatibility subtree `update()`.
 - `frame::fixed_step_scheduler` turns a frame delta into zero or more fixed
   logic steps plus an interpolation alpha. Excess catch-up is bounded by
   `max_frame_time` and `max_logic_steps_per_frame`.
+- `frame::logic_pacer` paces the outer logic frame loop at a fixed target rate
+  (default 60 Hz, unlimited when zero). It has no adaptive policy, does not
+  compute deltas and does not control `fixed_step_scheduler`; it only sleeps
+  until the next logic-frame deadline.
 - `frame::render_pacer` owns the target/desired render rate, unlimited mode,
-  throttle decisions, adaptive rate changes, and pacing sleep.
+  throttle decisions, adaptive rate changes, and pacing sleep. Both pacers use
+  the same physical `time_source` type, but own independent targets, states and
+  deadlines. In serial execution only one side should pace the loop; in parallel
+  execution the logic runner may use `logic_pacer` while the render runner uses
+  `render_pacer`.
 - `frame::time_budget` is a read-only view of remaining frame time. It does not
   reserve time or cancel work.
 
+### Logic runtime and frame coordinator
+
+`logic_runtime` owns a root `frame::time_domain` and an ordered set of
+`logic_module` objects. `create_module()` inserts a module and creates a
+private `time_domain` whose parent is the runtime root; the module owns it and
+`logic_module::time_domain()` returns it. Each frame first advances the root as
+a single node, then advances every module-owned time-domain subtree (including
+inactive modules). Active modules are visited in ascending
+`(module_order_key, module id)` order: the module's own fixed-step accumulator
+schedules zero or more fixed callbacks, followed by one variable callback pass
+and one finalize pass. Module callbacks receive `logic_frame_context`, which
+reports the frame index, module identity and name, phase, effective module
+delta, logical time, fixed-step index/delta, and alpha. There is no payload or
+logic snapshot: callbacks act directly on their captured application state.
+
+Children hold a strong parent reference, while a parent keeps only weak child
+references for subtree traversal. There is no time-domain registry: the module
+list is the discovery source for top-level module domains. Users may create
+children with `make_time_domain(*module.time_domain())`; those children start
+at zero time and are owned by their external `shared_ptr` holders. The
+`time_domain` API provides single-node `advance()`, subtree `advance_subtree()`,
+and the compatibility `update()` alias.
+
+Callbacks execute in registration order within each phase. `add_fixed()`,
+`add_variable()`, and `add_finalize()` return a `logic_module::callback_handle`
+accepted by `remove_callback()`. Control changes (callback registration/removal,
+activation, module ordering, module creation/destruction) are rejected
+while a frame is executing. They must be issued on the logic thread between
+frames. Each module's own time domain can be paused or scaled independently.
+Cross-module shared domains and `set_time_domain()` rebinding are not supported
+in this version.
+
+`module_order_key` is a signed 64-bit application key; lower values run first.
+Modules default to key 0 and equal keys fall back to module id (creation order).
+`logic_runtime::set_module_order(module, key)` changes a module's key and
+`logic_runtime::module_order(module)` queries it; `module_at(index)` uses the
+execution-order index. Keys are ordering instructions, not dependencies, and
+callers must reapply stable keys after re-creating a module.
+
+`frame::frame_coordinator` is renderer-agnostic. It accepts two
+`frame::frame_runner` callback contracts: `run_frame()` advances one frame and
+returns false to stop; `request_stop()` requests cooperative terminal
+cancellation; optional `request_quiescence()` is a non-terminal wake-up; and
+optional `initialize()` / `shutdown()` hooks run on the runner's own thread.
+`start()` is required before `run()`: it initializes render then logic and
+returns `frame_start_result::ready` with the parallel render thread parked at a
+ready gate and no frame executed. An engine loop may enable its bridge after
+`start()` and before `run()`. `run()` and `resume()` return
+`frame_run_result::{stopped, quiescent}`. A quiescence request stops launching
+new logic frames, lets an engine-supplied
+`frame_quiescence_barrier::wait_for_drain` wait for the bridge to drain, and then
+parks the render runner at its next boundary. The parallel render thread stays
+alive while quiescent and is reused after `resume()`. `request_stop()` remains
+terminal and takes precedence and does not drain the bridge. On a terminal stop
+or exception, shutdown runs on the runner threads in logic-then-render order
+before the render thread is joined; startup failures shut down only successful
+initializers. Serial mode invokes logic and render on the calling thread in
+order. Parallel mode runs the render callback on a thread owned by the
+coordinator while the logic callback runs on the calling thread. The coordinator
+owns the stop request and rethrows runner exceptions after the other side has
+been stopped and joined.
+
+The current implementation is deliberately smaller than the design targets:
+bridge transport, worker-task integration, stats/budget wiring, explicit
+dependencies, stop tokens, and the engine-loop composition are not yet
+implemented. The old layer-oriented `frame_loop`, `logic_pipeline`,
+`logic_stage`, and `snapshot` APIs have been removed. Implementation status is
+recorded in [docs/frame-module.md](docs/frame-module.md), with remaining work in
+[docs/frame-todo.md](docs/frame-todo.md) and the target model in
+[docs/frame-design.md](docs/frame-design.md).
+
 ### Stats and stage timing
 
-`frame::stats` keeps frame/prelude/logic/record-submit-present EMAs, FPS,
-budget utilization, jitter and over-budget flags, and a fixed rolling window.
+`frame::stats` keeps frame/prelude/logic/record-submit work EMAs, the legacy
+record-submit-present aggregate, FPS, budget utilization, jitter and over-budget
+flags, and a fixed rolling window. The work-only fields exclude present waits.
 
-Each logic and record pipeline owns a `frame::stage_timing_group`. Stage names
-are registered once during pipeline construction; per-frame updates use a stable
-index only. `stats` stores non-owning pointers to these groups and exposes them
-through `logic_stage_groups()` and `record_stage_groups()`. Dynamic/mod stage
-timing is not implemented.
-
-### Logic stages
-
-A stage is a CRTP type:
-
-```cpp
-class movement final
-    : public cyberverse::runtime::logic_stage<movement, game_payload, true> {
-public:
-  static constexpr std::string_view stage_name = "movement";
-
-  void update_impl(double dt) {
-    position += velocity * dt;
-  }
-};
-```
-
-A logic bundle declares its payload, fixed/variable stage counts, visitor hooks,
-and `extract()`:
-
-```cpp
-struct game_logic {
-  using payload_type = game_payload;
-
-  std::size_t fixed_step_stage_size() const noexcept { return 1; }
-  std::size_t variable_step_stage_size() const noexcept { return 0; }
-
-  template <typename Visitor>
-  void for_each_fixed_step_stages(Visitor&& visitor) { visitor(movement); }
-
-  template <typename Visitor>
-  void for_each_variable_step_stages(Visitor&&) {}
-
-  game_payload extract() { return { position }; }
-
-  movement movement;
-};
-```
-
-`logic_pipeline<game_logic>` owns the bundle, a `time_domain`, and a
-`fixed_step_scheduler`. `run()` reads the time domain's already-updated delta,
-runs fixed stages zero or more times, variable stages once, and calls
-`extract()` once.
+`frame::stage_timing_group` remains an indexed per-stage timing utility.
+`logic_runtime` does not populate it yet; the legacy `stats` registration APIs
+remain for existing executor consumers. Dynamic/mod stage timing is not
+implemented.
 
 ### Atomic shared ownership
 
@@ -327,10 +377,10 @@ violation and lets the task be destroyed safely.
 
 ## Boundary with render-core
 
-`runtime` provides timing, budgets, stage orchestration, logic snapshots, fence
-tokens, and task-queue primitives. `render-core::frame` provides Diligent
-recording, submission/presentation, `frame_context`, `record_stage`,
-`record_pipeline`, `recorded_pass`, `submit_runner`, and the serial
+`runtime` provides logic_runtime, logic_module, frame_coordinator, time domains,
+timing, budgets, fence tokens, and task-queue primitives. `render-core::frame`
+provides Diligent recording, submission/presentation, the renderer-side frame
+context, record pipelines, and — until the P2 migration — the legacy
 `pipeline_executor`.
 
 See `render-core/README.md` for the record/submit and frame-executor API.

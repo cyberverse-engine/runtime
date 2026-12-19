@@ -7,14 +7,17 @@ This file provides guidance to coding agents working in this repository.
 `runtime` is the portable frame runtime of Cyberverse Engine: C++23, built as
 `cyberverse::runtime::static_lib`. It owns physical time sources, hierarchical
 logical time domains, fixed-step advancement, render pacing, frame and per-stage
-statistics, the compile-time logic pipeline, fence tokens, and the
-render-thread-aware task queue.
+statistics, fence tokens, the render-thread-aware task queue, the logic execution
+domain (`logic_runtime`, `logic_module`, `logic_frame_context`), and the generic
+`frame::frame_coordinator`.
 
 It depends on the C++ standard library, `Threads::Threads`, and NVIDIA
 `stdexec` (the `std::execution` implementation). It does not link
 DiligentEngine, `platform/`, render-core, math libraries, or scene types.
-Recording, submission, presentation, and the serial frame executor live in
-`render_core::frame`.
+Recording, submission, presentation, and the legacy serial
+`pipeline_executor` live in `render_core::frame`; runtimes are wrapped into
+`frame_runner` callbacks by the engine layer. No renderer type enters runtime's
+public frame headers.
 
 Public API headers live under `src/cyberverse/runtime/`; `src/cyberverse/runtime.hpp`
 is the umbrella header. `src/` is the include root.
@@ -45,29 +48,39 @@ ctest --test-dir /tmp/cyberverse-runtime-test --output-on-failure
 ## Architecture
 
 ```text
-time_source / steady_time_source        physical monotonic time
-runtime::execution::handle<R, E>        non-owning task observer with result/error
-runtime::execution::scope_handle<R, E>  owning task handle with result/error
-runtime::execution::scheduler           explicit stdexec thread pool
-runtime::execution::task_scope          owning child scope over the same pool
-runtime::execution::strand              serial FIFO view over a scope
-runtime::execution::async_when_all      runtime-sized all-of over homogeneous tasks
-frame::time_domain_tree                 logical pause/time-scale hierarchy
-frame::fixed_step_scheduler             fixed-step accumulator
-frame::render_pacer                     render pacing and adaptation
-frame::stats                            frame statistics
-frame::stage_timing_group               indexed per-stage timings
-frame::time_budget                      read-only remaining-time view
-logic_stage (CRTP) -> logic_pipeline -> snapshot<Payload>
-fence_token / fence_timeline            generic completion tokens
-cooperative_task<Yield, Handler>        cancellable long-running coroutine
-atomic_shared_ptr<T>                    atomic shared ownership
-task_queue / this_thread                render-thread lanes and role
+time_source / steady_time_source          physical monotonic time
+runtime::execution::handle<R, E>         non-owning task observer with result/error
+runtime::execution::scope_handle<R, E>   owning task handle with result/error
+runtime::execution::scheduler            explicit stdexec thread pool
+runtime::execution::task_scope           owning child scope over the same pool
+runtime::execution::strand               serial FIFO view over a scope
+runtime::execution::async_when_all       runtime-sized all-of over homogeneous tasks
+frame::time_domain / make_time_domain    logical pause/time-scale hierarchy
+frame::time_domain_tree                  legacy root owner for old pipelines
+frame::fixed_step_scheduler              per-module fixed-step accumulator
+frame::logic_pacer                       fixed-rate outer logic-frame pacing
+frame::render_pacer                      render pacing and adaptation
+frame::stats                             frame statistics
+frame::stage_timing_group                indexed per-stage timings
+frame::time_budget                       read-only remaining-time view
+frame::frame_coordinator / frame_runner  serial/parallel frame runner coordination
+logic_runtime / logic_module / logic_frame_context   logic execution domain
+fence_token / fence_timeline             generic completion tokens
+cooperative_task<Yield, Handler>         cancellable long-running coroutine
+atomic_shared_ptr<T>                     atomic shared ownership
+task_queue / this_thread                 render-thread lanes and role
 ```
 
-`render_core::frame::pipeline_executor` is the serial frame entry. It uses
-runtime timing, budgets, logic pipelines, and stage timings, but the executor
-and all Diligent recording/submission types live in render-core.
+`logic_runtime` owns an ordered set of `logic_module` objects and a root time
+domain. Users register fixed, variable, and finalize callbacks on modules; the
+runtime advances active modules in ascending `(module_order_key, module id)`
+order and never interprets callback captures. `logic_runtime`, `logic_module`,
+and `logic_frame_context` live in `cyberverse::runtime`; frame-level mechanisms
+(including `frame_coordinator`) live in `cyberverse::runtime::frame`.
+
+Frame-layer types from the earlier design (`frame_loop`, `layer`, `frame_host`,
+`frame_services`, `frame_tick`, `logic_pipeline`, `logic_stage`, `snapshot`)
+have been removed. The execution API bullets below remain current.
 
 - `execution.hpp`: public `cyberverse::runtime::execution` namespace. It includes
   stdexec and exposes `handle<R, E>`, `scope_handle<R, E>`, `scheduler`, `strand`,
@@ -246,19 +259,50 @@ and all Diligent recording/submission types live in render-core.
   task) lives in `execution/detail/strand_impl.hpp`; do not add a hidden worker
   pool or strand-local unscheduled queue, because queued work must stay visible
   to the owning scope's close().
-- `snapshot<Payload>`: logic metadata, payload, and per-logic timing.
-- `logic_stage<Derived, Payload, FixedStep>`: CRTP, no virtual dispatch.
-  Derived stages may define `static constexpr std::string_view stage_name`.
-- `logic_pipeline<Stages>`: owns Stages, a `time_domain`, and one
-  `frame::fixed_step_scheduler`; fixed stages run N times, variable stages once.
-  `LogicStageBundle` requires payload, both stage counts, both visitor hooks,
-  and `extract()`.
+- `logic_runtime`: logic-domain service. It owns a root `time_domain` and
+  `logic_module` objects sorted by `(module_order_key, module id)`.
+  `create_module()` inserts a module and creates its private time domain under
+  the root, `destroy_module()` removes one, and `run_frame(frame_delta)`
+  advances only the root node and then each module's owned time-domain subtree.
+  Runtime code must never call root's recursive subtree update after advancing
+  module domains, or it will double-advance time.
+  `set_module_order()`/`module_order()` use the signed integer
+  `module_order_key` (default 0); equal keys tie-break by module id, and
+  `module_at(index)` is an execution-order index. Module/control changes are
+  rejected while a frame is executing; the runtime is not thread-safe.
+- `logic_module`: independently activated callback collection. `add_fixed()`,
+  `add_variable()`, and `add_finalize()` return a removable `callback_handle`;
+  each module owns one private time domain (parent = runtime root) and one
+  fixed-step accumulator. Callbacks
+  are invoked in registration order. Modules are independent: deactivating or
+  destroying one leaves other modules and the runtime intact.
+- `logic_frame_context` / `logic_phase`: per-callback read-only facts including
+  frame index, module id/name, phase, effective delta, logical time, fixed-step
+  index/delta, and alpha. It is not a snapshot and has no stop token or budget.
+- `frame::logic_pacer`: fixed-rate outer logic-frame pacing (default 60 Hz,
+  0/negative/non-finite = unlimited) with `should_throttle()` and
+  `sleep_until_next_frame(time_source&)`. It is independent of render_pacer
+  (separate target, state, deadline), has no adaptive policy, and does not
+  compute deltas or control fixed_step_scheduler.
+- `frame::frame_coordinator` / `frame::frame_runner`: generic serial/parallel
+  coordination of two runner callback sets. Serial calls logic then render on the
+  caller; parallel gives render a dedicated thread. It does not own runtimes or
+  interpret their content. `start()` performs optional render-then-logic
+  initialization on runner threads and returns ready before any frame runs;
+  `run()` requires ready; `resume()` requires quiescent. `request_quiescence()`
+  and the optional `frame_quiescence_barrier::wait_for_drain` implement a
+  recoverable safe boundary; the parallel render thread stays parked across
+  ready and quiescence. Terminal stop or errors run optional shutdown callbacks
+  in logic-then-render order and join the render thread; stop does not drain the
+  bridge. Bridge transport, engine-loop composition, worker task integration,
+  and explicit dependency scheduling are still TODO.
 - `frame::stage_timing_group`: fixed-size stage list addressed by index. Names
   are registered once at construction; per-frame recording never hashes or
   compares names. `stats` holds non-owning pointers to each pipeline group.
-- `frame::stats`: frame/prelude/logic/record-submit-present EMAs; FPS,
-  utilization, jitter/over-budget flags, rolling window, and stage-group
-  registration. Dynamic/mod stage timing is not implemented.
+- `frame::stats`: frame/prelude/logic/record-submit work EMAs plus the legacy
+  record-submit-present aggregate; FPS, utilization, jitter/over-budget flags,
+  rolling window, and stage-group registration. Dynamic/mod stage timing is not
+  implemented.
 - `frame::time_budget`: `unlimited()` or a finite duration bound to a
   `time_source`; exposes `has_remaining()`, `remaining_seconds()`,
   `used_seconds()`, and `deadline_seconds()`. It never reserves time or cancels
@@ -280,28 +324,68 @@ and all Diligent recording/submission types live in render-core.
   the budget predicate and leaves the task active for the next resume.
 - `fence_token` shares completion state through `fence_timeline`; it reports
   pending/complete/cancelled/failed states without blocking.
-- `task_queue` is the cross-thread submission path for the frame loop.
+- `task_queue` is the render-thread-aware cross-thread submission utility.
   `execution::scheduler` is the explicit opt-in stdexec thread pool. Do not add
   other hidden worker pools or threads.
 - `this_thread` marks and queries the render-thread role.
 
+### Logic frame model
+
+`docs/frame-design.md` defines the current design. `logic_runtime`,
+`logic_module`, `logic_frame_context`, and `frame::frame_coordinator` are
+implemented. A logic frame advances the root time domain as a single node, then
+every module-owned time-domain subtree (including inactive modules). It then
+visits active modules in ascending `(module_order_key, module id)` order; each
+module runs fixed-step callbacks zero or more times, variable-step callbacks
+once, and finalize callbacks once. Module deactivation and destruction do not
+affect other modules.
+
+Time domains form an explicit root/child tree with no names or paths. The root
+is owned by `logic_runtime`; each module automatically owns a child whose parent
+is root, and users may create child domains with `make_time_domain()`.
+Children hold strong parent references; parents hold only weak child lists for
+subtree advancement and never own children. There is no time-domain registry and
+no shared-domain/rebind API in this version. There are no old `layer` or
+pipeline-set concepts. Implementation status is documented in
+[docs/frame-module.md](docs/frame-module.md); remaining work is tracked in
+[docs/frame-todo.md](docs/frame-todo.md).
+
 ## API semantics
 
-- Concepts use UpperCamelCase (`LogicStageBundle`).
-- `logic_pipeline::run()` takes no frame delta; it reads the bound time domain's
-  delta after the tree is updated.
-- Fixed stages run zero or more times; variable stages run once per frame.
-  `extract()` is called once and is included in `logic_perf_stats.logic_time`.
-  `alpha` comes from the fixed-step scheduler.
-- `logic_meta` carries `logic_tick`, `logic_delta`, `alpha`, `clock_time`, and
-  `dropped_backlog`.
-- Stage callbacks are not `noexcept`; exceptions propagate.
-- `time_source` is the physical time seam; `fence_pool` and the frame executor
-  are render-core concepts, not runtime stage APIs.
-- `time_budget` is read-only and advisory. Cancellation is a separate concern.
+- Concepts use UpperCamelCase; public runtime types use lower_snake_case.
+- `logic_runtime::run_frame(double)` advances the root time domain as one node,
+  then every module-owned time-domain subtree (including inactive modules), and
+  then visits active modules in ascending `(module_order_key, module id)` order.
+  A module runs fixed steps first, variable once, finalize once, all from its
+  owned domain.
+- `logic_module` callbacks are registered for a phase and run in registration
+  order. Empty callbacks and in-frame control changes throw.
+- Callback exceptions propagate. The reentrancy guard resets; frame index is not
+  incremented; time-domain advancement and prior callback effects are not rolled
+  back.
+- `logic_frame_context` is valid only during its callback; it carries scheduling
+  facts, not state. It is not a snapshot.
+- `frame::frame_coordinator` takes `frame_runner::{run_frame, request_stop,
+  request_quiescence, initialize, shutdown}` and an optional
+  `frame_quiescence_barrier`. `start()` must return ready before `run()`; it
+  initializes render then logic on their runner threads and leaves no frame
+  executed. `run()`/`resume()` return `frame_run_result::{stopped, quiescent}`.
+  Serial and parallel are implemented; request_stop is sticky, safe across
+  threads, and does not drain the bridge; quiescence is recoverable and resumes
+  the same parallel render thread. Terminal cleanup invokes shutdown in
+  logic-then-render order and joins the render thread. Runner exceptions
+  propagate after stopping, shutting down, and joining the other side.
+- `frame::frame_runner::request_stop` must be idempotent, non-blocking, and
+  safe to call concurrently with that runner's `run_frame`. It and
+  request_quiescence are not called before start() returns ready.
+  initialize must clean its own partial state when it throws; shutdown callbacks
+  run on the runner's execution thread and do not destroy the runner object.
+- `time_source` is the physical time seam; `time_budget` is read-only and
+  advisory. Cancellation is a separate concern.
 - `stage_timing_group` uses indices only. Do not add per-frame string lookup.
-- The frame loop is single-threaded. `execution::scheduler` is the explicit
-  opt-in stdexec thread pool; do not add other hidden worker pools or threads.
+- `execution::scheduler` is the explicit opt-in stdexec thread pool; do not add
+  other hidden worker pools or threads. Logic execution is single-threaded in
+  the current implementation.
 
 ### Async API naming
 
@@ -334,6 +418,23 @@ only choose ownership, environment, and terminal-status adaptation. Do not
 duplicate the coroutine body, validation, or error mapping across `async_`,
 `start_`, and `spawn_` versions.
 
+### Callback and threading policy
+
+The `logic_module` callback boundary is intentionally type-erased
+(`std::function<void(logic_frame_context&)>`): callbacks capture arbitrary
+application types, and runtime must not be templated by them. Do not add more
+type erasure inside the per-step loop. `frame_runner` uses `std::function`
+callbacks for the same boundary.
+
+`logic_runtime` and `logic_module` control operations are not synchronized. Run
+them on the logic thread outside `run_frame()`. In-frame changes throw
+`std::logic_error`; `run_frame()` reentrancy also throws. `frame_coordinator`
+owns its parallel render thread; its `request_stop()` and
+`request_quiescence()` are safe from any thread. Runner request callbacks must
+therefore be thread-safe and
+non-blocking. Do not add hidden worker pools; use `execution::scheduler` when
+worker tasks are later integrated.
+
 ## Removed APIs
 
 `clock_node`, `clock_tree`, `frame_schedule`, `frame_clock`, `frame_budget`,
@@ -341,7 +442,9 @@ duplicate the coroutine body, validation, or error mapping across `async_`,
 `submit_runner`, `fence_pool`, and `pipeline_scheduler` were moved or removed.
 `task_state`, `start_with_task_state`, and `spawn_with_task_state` were removed;
 task observation now uses `handle<R, E>` and `scope_handle<R, E>`. Runtime no
-longer owns recording/submission or a frame scheduler.
+longer owns recording/submission; it owns the logic execution domain, the
+generic frame coordinator, and time-domain ownership, while recording,
+submission, presentation, and every renderer type stay in render-core.
 `scheduler::pool_scheduler()` and `scheduler::pool_scheduler_type` were
 replaced by `scheduler::make_scope()` and `execution::task_scope`;
 `pool_scheduler` is now only a type alias used by `task_scope::scheduler()`.

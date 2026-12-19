@@ -61,6 +61,25 @@ struct render_pacing_sample {
 
   /** @brief Smoothed record/submit/present time divided by the frame budget. */
   double record_submit_present_utilization = 0.0;
+
+  /**
+   * Smoothed record/submit work utilization for new frame loops.
+   *
+   * This is the work-only replacement for
+   * record_submit_present_utilization. The legacy field remains for existing
+   * callers; observe() takes the larger of the two compatibility inputs.
+   */
+  double record_submit_utilization = 0.0;
+
+  /**
+   * Work-only over-budget signal for frame loops that must not feed cadence
+   * diagnostics into adaptation.
+   *
+   * New frame loops derive this from work utilization instead of frame_time.
+   * observe() treats it as an over-budget signal alongside the legacy
+   * @ref over_budget field.
+   */
+  bool work_over_budget = false;
 };
 
 /**

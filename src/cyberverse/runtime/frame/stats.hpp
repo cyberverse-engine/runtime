@@ -46,13 +46,23 @@ struct sample {
 
   /** Fence-pool expansions caused by no free fence in this frame. */
   std::uint32_t fence_pool_expansions = 0;
+
+  /**
+   * Record/submit work time in this frame, excluding present blocking waits.
+   *
+   * New frame loops populate this field. The legacy
+   * @ref record_submit_present_time field remains for old pipeline executors
+   * that still include presentation in one aggregate.
+   */
+  double record_submit_time = 0.0;
 };
 
 /**
  * @brief Exponentially smoothed frame timing and health flags.
  *
- * Every recorded sample updates four independent EMAs: frame interval, prelude
- * time, logic time, and record+submit+present time. The first sample initializes the EMAs
+ * Every recorded sample updates independent EMAs for frame interval, prelude
+ * time, logic time, record/submit work time, and the legacy
+ * record+submit+present aggregate. The first sample initializes the EMAs
  * directly; it does not raise the jitter or over-budget flags because startup
  * work is not a representative steady-state frame.
  *
@@ -120,6 +130,9 @@ public:
   /** @brief Smoothed record+submit+present time in seconds (0 before the first sample). */
   double smoothed_record_submit_present_time() const noexcept;
 
+  /** @brief Smoothed record/submit work time in seconds, excluding present waits. */
+  double smoothed_record_submit_time() const noexcept;
+
   /**
    * @brief Instantaneous frames per second derived from the smoothed interval.
    *
@@ -135,6 +148,9 @@ public:
 
   /** @brief Smoothed record+submit+present time divided by the frame budget. */
   double record_submit_present_utilization() const noexcept;
+
+  /** @brief Smoothed record/submit work time divided by the frame budget. */
+  double record_submit_utilization() const noexcept;
 
   /**
    * @brief Return whether the last @ref jitter_streak_threshold frames jittered.
@@ -228,6 +244,9 @@ private:
 
   /** @brief Smoothed record+submit+present time in seconds. */
   double smoothed_record_submit_present_time_ = 0.0;
+
+  /** @brief Smoothed record/submit work time in seconds. */
+  double smoothed_record_submit_time_ = 0.0;
 
   /** @brief Number of frames recorded since construction or reset. */
   std::uint64_t total_frames_ = 0;

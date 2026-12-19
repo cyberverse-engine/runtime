@@ -60,3 +60,51 @@ TEST_CASE("render_pacer adapts the render target from pacing samples", "[runtime
   });
   CHECK(pacer.target_render_hz() > reduced);
 }
+
+TEST_CASE("render_pacer accepts the work-only utilization field", "[runtime][render-pacer]") {
+  render_pacer_config config;
+  config.auto_adjust_interval = 1;
+  render_pacer pacer(config);
+
+  pacer.observe(render_pacing_sample{
+      .total_frames = 1,
+      .over_budget = true,
+      .jittering = false,
+      .logic_utilization = 0.9,
+      .record_submit_present_utilization = 0.8,
+  });
+  const double reduced = pacer.target_render_hz();
+  REQUIRE(reduced < pacer.desired_render_hz());
+
+  pacer.observe(render_pacing_sample{
+      .total_frames = 2,
+      .over_budget = false,
+      .jittering = false,
+      .logic_utilization = 0.0,
+      .record_submit_utilization = 0.9,
+  });
+  CHECK(pacer.target_render_hz() == Approx(reduced));
+
+  pacer.observe(render_pacing_sample{
+      .total_frames = 3,
+      .over_budget = false,
+      .jittering = false,
+      .logic_utilization = 0.0,
+      .record_submit_utilization = 0.1,
+  });
+  CHECK(pacer.target_render_hz() > reduced);
+}
+
+TEST_CASE("render_pacer accepts the work-only over-budget signal", "[runtime][render-pacer]") {
+  render_pacer_config config;
+  config.auto_adjust_interval = 1;
+  render_pacer pacer(config);
+
+  pacer.observe(render_pacing_sample{
+      .total_frames = 1,
+      .logic_utilization = 0.9,
+      .record_submit_utilization = 0.8,
+      .work_over_budget = true,
+  });
+  CHECK(pacer.target_render_hz() < pacer.desired_render_hz());
+}

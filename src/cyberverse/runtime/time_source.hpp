@@ -18,11 +18,11 @@ namespace runtime {
 /**
  * @brief Monotonic physical time source used for pacing and wait deadlines.
  *
- * The frame delta itself still comes from the application's
- * frame executor PipelineBundle::consume_frame_delta so callers can inject
- * synthetic time. A `time_source` only answers "what time is it now" and "sleep
- * until this deadline"; it lets tests provide deterministic pacing without
- * touching the real system clock.
+ * The frame delta itself is passed explicitly to logic_runtime::run_frame by
+ * the application's runner so callers can inject synthetic time. A time_source
+ * only answers "what time is it now" and "sleep until this deadline"; it lets
+ * tests provide deterministic pacing (including logic_pacer) without touching
+ * the real system clock.
  *
  * This type is deliberately separate from `frame::time_domain`: a time source
  * is physical and unmodifiable, while a time domain is a logical clock that can

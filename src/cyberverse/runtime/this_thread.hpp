@@ -16,10 +16,11 @@ namespace runtime {
 /**
  * @brief Return whether the calling thread has been marked as a render thread.
  *
- * The flag is thread-local and starts false. @ref render_core::frame::pipeline_executor::step_frame
- * marks the calling thread before any frame callback, so stages, presenters, and
- * render helpers can assert that they run on the render thread. The flag stays
- * true for the rest of that thread's lifetime.
+ * The flag is thread-local and starts false. frame_coordinator marks its
+ * dedicated render thread in parallel mode and the calling thread when it runs
+ * a serial render runner, so presenters and render helpers can assert that
+ * they run on a render thread. The flag stays true for the rest of that
+ * thread's lifetime.
  *
  * @return True when the calling thread is a render thread.
  */
@@ -28,8 +29,9 @@ bool is_this_render_thread() noexcept;
 /**
  * @brief Mark the calling thread as a render thread.
  *
- * This is idempotent. @ref render_core::frame::pipeline_executor::step_frame calls it automatically;
- * call it directly only when a thread performs render work outside the pipeline.
+ * This is idempotent. frame_coordinator calls it automatically for render
+ * runners; call it directly when a thread performs render work outside the
+ * coordinator.
  * There is intentionally no unset operation: a thread keeps the role until it
  * exits.
  */

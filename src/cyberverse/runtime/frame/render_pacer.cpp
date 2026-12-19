@@ -120,9 +120,10 @@ void render_pacer::observe(const render_pacing_sample& sample) noexcept {
   }
   frames_since_adjust_ = 0;
 
-  const double utilization = std::max(sample.logic_utilization, sample.record_submit_present_utilization);
+  const double utilization = std::max(
+      { sample.logic_utilization, sample.record_submit_present_utilization, sample.record_submit_utilization });
 
-  if (sample.over_budget) {
+  if (sample.over_budget || sample.work_over_budget) {
     target_render_hz_ = std::max(config_.min_render_hz, target_render_hz_ * kShrinkFactor);
   } else if (!sample.jittering && utilization < kRecoveryUtilization) {
     target_render_hz_ = std::min(desired_render_hz_, target_render_hz_ * kGrowFactor);
