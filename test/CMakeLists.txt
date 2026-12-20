@@ -23,7 +23,8 @@ add_executable(
   task_scope_test.cpp
   strand_test.cpp
   fence_test.cpp
-  frame_coordinator_test.cpp
+  bridge_test.cpp
+  coordinator_test.cpp
   fixed_step_scheduler_test.cpp
   stats_test.cpp
   logic_pacer_test.cpp

@@ -12,7 +12,7 @@ runtime 已完成帧层拆分，只保留可移植的帧运行时原语：
 - 帧统计与分阶段统计：`frame::stats` / `frame::stage_timing_group`
 - 只读时间预算：`frame::time_budget`
 - 逻辑执行域：`logic_runtime` / `logic_module` / `logic_frame_context`
-- 帧执行协调：`frame::frame_coordinator` / `frame_runner`（串行/并行）
+- 帧执行协调：`frame::coordinator` / `runner`（串行/并行）
 - 通用完成令牌：`fence_token` / `fence_timeline`
 - 长任务协程：`cooperative_task<Yield, ViolationHandler>`；禁止 `co_await`，
   支持 `cooperative_task_skip` 强制让出；默认违规策略为
@@ -86,20 +86,21 @@ runtime 已完成帧层拆分，只保留可移植的帧运行时原语：
   `logic_frame_context` 提供帧号、模块身份、有效 delta、固定步信息与 alpha；
   `logic_runtime` 支持 `module_order_key` 显式排序（默认 0，同 key 按 module id），
   并为每个模块自动创建 parent 为 root 的私有 time domain。
-- `frame::frame_coordinator` 以 `frame_runner` 回调协调逻辑/渲染两侧：串行按序
+- `frame::coordinator` 以 `runner` 回调协调逻辑/渲染两侧：串行按序
   调用，并行由 coordinator 拥有专用渲染线程并处理停止、join 和异常；并已实现
   可恢复的 quiescent 安全边界、桥排空 barrier 钩子、显式 start/ready 与
-  runner initialize/shutdown 生命周期以及 resume。
+  runner initialize/shutdown 生命周期以及 resume。通用 `bridge<Payload>` 也提供
+  串行单槽/并行有界 SPSC 两种传输、发布和应用水位、drain 与取消。
 
 Diligent 录制、提交、present 和具体渲染类型仍留在 `render_core::frame`，旧的
 `pipeline_executor` 也在那里直到迁移完成；runtime 不依赖 DiligentCore，并拥有
-逻辑执行域 `logic_runtime` 及 frame_coordinator。
+逻辑执行域 `logic_runtime` 及 coordinator。
 
 目标设计见 [`frame-design.md`](frame-design.md)。当前已实现核心 logic_runtime、
-logic_module、logic_frame_context 和 frame_coordinator（含 start/ready、
-shutdown 与 quiescent 安全边界）；
-bridge transport、worker 集成、统计/预算接入、显式依赖和 engine loop 组合尚未
-实现。`time_domain_tree` 仅
+logic_module、logic_frame_context、coordinator（含 start/ready、shutdown 与
+quiescent 安全边界）和通用 bridge<Payload>（serial/parallel 传输、水位、drain
+与 cancel）；scene/render 的 bridge payload 接入、worker 集成、统计/预算接入、
+显式依赖和 engine loop 组合尚未实现。`time_domain_tree` 仅
 作为旧 executor 的最小兼容根持有者保留。实现现状见
 [`frame-module.md`](frame-module.md)，剩余工作见 [`frame-todo.md`](frame-todo.md)。
 

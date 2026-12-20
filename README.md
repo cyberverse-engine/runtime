@@ -56,7 +56,8 @@ runtime::execution::scheduler            explicit stdexec thread pool
 runtime::execution::strand               serial FIFO view over the pool
 logic_runtime / logic_module             logic execution domain and lifecycle groups
 logic_frame_context                      per-callback scheduling facts
-frame::frame_coordinator / frame_runner  serial/parallel frame runner coordination
+frame::coordinator / runner  serial/parallel frame runner coordination
+frame::bridge<Payload>        serial/parallel logic-to-render batch transport
 frame::time_domain / make_time_domain    logical pause/time-scale tree
 frame::time_domain_tree                  legacy root owner for old pipelines
 frame::fixed_step_scheduler               fixed-step accumulator
@@ -300,18 +301,18 @@ Modules default to key 0 and equal keys fall back to module id (creation order).
 execution-order index. Keys are ordering instructions, not dependencies, and
 callers must reapply stable keys after re-creating a module.
 
-`frame::frame_coordinator` is renderer-agnostic. It accepts two
-`frame::frame_runner` callback contracts: `run_frame()` advances one frame and
+`frame::coordinator` is renderer-agnostic. It accepts two
+`frame::runner` callback contracts: `run_frame()` advances one frame and
 returns false to stop; `request_stop()` requests cooperative terminal
 cancellation; optional `request_quiescence()` is a non-terminal wake-up; and
 optional `initialize()` / `shutdown()` hooks run on the runner's own thread.
 `start()` is required before `run()`: it initializes render then logic and
-returns `frame_start_result::ready` with the parallel render thread parked at a
+returns `start_result::ready` with the parallel render thread parked at a
 ready gate and no frame executed. An engine loop may enable its bridge after
 `start()` and before `run()`. `run()` and `resume()` return
-`frame_run_result::{stopped, quiescent}`. A quiescence request stops launching
+`run_result::{stopped, quiescent}`. A quiescence request stops launching
 new logic frames, lets an engine-supplied
-`frame_quiescence_barrier::wait_for_drain` wait for the bridge to drain, and then
+`quiescence_barrier::wait_for_drain` wait for the bridge to drain, and then
 parks the render runner at its next boundary. The parallel render thread stays
 alive while quiescent and is reused after `resume()`. `request_stop()` remains
 terminal and takes precedence and does not drain the bridge. On a terminal stop
@@ -323,10 +324,22 @@ coordinator while the logic callback runs on the calling thread. The coordinator
 owns the stop request and rethrows runner exceptions after the other side has
 been stopped and joined.
 
+`frame::bridge<Payload>` is the generic one-way batch transport between the
+logic and render domains. Its payload type is supplied by the integration
+layer. `publish()` submits one complete immutable batch; the bridge assigns a
+monotonic sequence and tracks `published_sequence()` /
+`applied_sequence()`. `try_acquire()` and `wait_for_batch()` return a
+`bridge_batch<Payload>`; after applying it the consumer calls
+`mark_applied(sequence)`. `wait_for_drain()` waits for
+`applied_sequence() == published_sequence()`, and `cancel()` wakes waiters and
+rejects further publishes without draining. Serial mode uses a same-thread
+single slot with no locks; parallel mode uses a bounded SPSC queue whose
+capacity counts both queued and in-flight batches.
+
 The current implementation is deliberately smaller than the design targets:
-bridge transport, worker-task integration, stats/budget wiring, explicit
-dependencies, stop tokens, and the engine-loop composition are not yet
-implemented. The old layer-oriented `frame_loop`, `logic_pipeline`,
+scene/render bridge payload wiring, worker-task integration, stats/budget
+wiring, explicit dependencies, stop tokens, and the engine-loop composition
+are not yet implemented. The old layer-oriented `frame_loop`, `logic_pipeline`,
 `logic_stage`, and `snapshot` APIs have been removed. Implementation status is
 recorded in [docs/frame-module.md](docs/frame-module.md), with remaining work in
 [docs/frame-todo.md](docs/frame-todo.md) and the target model in
@@ -377,8 +390,8 @@ violation and lets the task be destroyed safely.
 
 ## Boundary with render-core
 
-`runtime` provides logic_runtime, logic_module, frame_coordinator, time domains,
-timing, budgets, fence tokens, and task-queue primitives. `render-core::frame`
+`runtime` provides logic_runtime, logic_module, coordinator, bridge, time
+domains, timing, budgets, fence tokens, and task-queue primitives. `render-core::frame`
 provides Diligent recording, submission/presentation, the renderer-side frame
 context, record pipelines, and — until the P2 migration — the legacy
 `pipeline_executor`.

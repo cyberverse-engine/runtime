@@ -1,9 +1,10 @@
 # runtime 逻辑帧与调度设计
 
-> 状态：核心执行域、显式模块排序键、time_domain 的每模块私有域归属，以及
-> frame_coordinator 的启动/就绪、shutdown 和 quiescent 安全边界已实现
-> （2026-12-19 审核）；bridge transport、worker 接入、统计/预算集成、显式依赖
-> 模型等仍待实现。当前 API 是这一目标设计的首个实现，签名仍可随后续设计收敛。
+> 状态：核心执行域、显式模块排序键、time_domain 的每模块私有域归属、
+> coordinator 的启动/就绪、shutdown 和 quiescent 安全边界，以及通用
+> `bridge<Payload>` 的 serial/parallel 实现已实现（2026-12-20 审核）；
+> scene/render payload 接线、worker 接入、统计/预算集成、显式依赖模型等仍待
+> 实现。当前 API 是这一目标设计的首个实现，签名仍可随后续设计收敛。
 >
 > 本文定义 runtime 的逻辑执行域：逻辑帧循环、调度、时间、worker 任务和到渲染域
 > 的通用批次传输。游戏状态、ECS world、scene instance、scene system、渲染场景
@@ -26,9 +27,9 @@
    逻辑执行域拥有权威模拟状态和逻辑帧；渲染执行域拥有 GPU、render world、view、
    render graph 和 present。两边只通过不可变批次通信。
 
-3. **engine loop 位于 engine 层，runtime 提供通用 frame_coordinator。**  
+3. **engine loop 位于 engine 层，runtime 提供通用 coordinator。**  
    engine loop 拥有具体的 logic_runtime 和 RenderRuntime，并把两个 frame runner
-   交给 runtime 的 `frame_coordinator`。coordinator 负责串行/并行执行、线程资源和
+   交给 runtime 的 `coordinator`。coordinator 负责串行/并行执行、线程资源和
    生命周期机制，但不依赖 render-core 的具体类型。
    除不可恢复的 `request_stop()` 外，它还提供可恢复的 quiescent 安全边界，供
    engine loop 在提交 scene transition transaction 前暂停两侧 runner。
@@ -87,7 +88,7 @@ scene 层与 runtime 的边界见
 
 ```text
 EngineLoop（engine 层，拥有下面的 runtime 和 coordinator）
-├─ frame_coordinator（runtime 通用机制，不依赖 render-core）
+├─ coordinator（runtime 通用机制，不依赖 render-core）
 │    ├─ logic runner → logic_runtime
 │    └─ render runner → RenderRuntime（不透明）
 ├─ logic_runtime
@@ -98,7 +99,7 @@ EngineLoop（engine 层，拥有下面的 runtime 和 coordinator）
 │  │    └─ private time domain（parent = root）
 │  ├─ time domains / fixed-step accumulators
 │  ├─ task execution / worker integration
-│  └─ bridge_producer：通用批次通道
+│  └─ bridge<Payload>：通用批次通道
 └─ RenderRuntime
    ├─ render frame loop
    ├─ render world / view / scene renderer
@@ -123,7 +124,7 @@ cyberverse::runtime
 ├─ time_source / task_queue
 ├─ execution（scheduler、task_scope、handle 等）
 └─ frame
-   ├─ frame_coordinator
+   ├─ coordinator
    ├─ time_domain
    ├─ fixed_step_scheduler
    ├─ time_budget
@@ -183,7 +184,7 @@ cyberverse::runtime
 - callback 中只能调用 `scene_manager` / application 的请求接口，不能直接
   `create_module`、`destroy_module`、`set_active`、增删回调或改模块顺序；
 - engine loop 拥有 scene transition transaction。需要切换时，它通过
-  `frame_coordinator` 请求 quiescent；`run()` 返回 quiescent 后，logic 侧当前帧
+  `coordinator` 请求 quiescent；`run()` 返回 quiescent 后，logic 侧当前帧
   已经结束且不再启动下一帧，render 侧也停在边界，此时 engine loop 在没有逻辑帧
   执行的窗口直接调用现有模块控制接口；
 - engine loop 在同一 quiescent 窗口完成模块结构、ECS world、scene 和渲染状态
@@ -239,9 +240,9 @@ cyberverse::runtime
 
 对普通使用者，逻辑侧的核心概念是 `logic_runtime`、`logic_module`、
 `logic_frame_context` 和通过 module 取得的 `time_domain`。
-`frame_coordinator`、`RenderRuntime` 属于 engine 层集成面；`bridge_producer`、
-`frame_batch` 和内部调度表属于 bridge/runtime 的集成与实现细节，不作为游戏逻辑
-API 暴露。
+`coordinator`、`RenderRuntime` 属于 engine 层集成面；`bridge<Payload>`、
+`bridge_batch<Payload>` 和内部调度表属于 bridge/runtime 的集成与实现细节，不作为
+游戏逻辑 API 暴露。
 
 ### logic_runtime
 
@@ -324,7 +325,7 @@ logic_runtime，也不得影响菜单等独立模块。
 
 它不包含整个 ECS world 或游戏状态，也不是 snapshot；只在回调执行期间有效。
 
-### frame_coordinator
+### coordinator
 
 runtime 提供的通用执行协调类型。它不依赖 render-core，也不拥有具体的
 logic_runtime/RenderRuntime；engine loop 构造并拥有具体 runtime，把两个
@@ -353,7 +354,7 @@ coordinator 不负责：
 
 #### 生命周期、启动/就绪与 quiescent 安全边界
 
-`frame_coordinator` 提供两个互不等价的停止机制：
+`coordinator` 提供两个互不等价的停止机制：
 
 - **`request_stop()`**：不可恢复的最终停止；停止后续帧、进入 runner shutdown、join
   线程。它用于 engine loop 关闭或致命错误，不用于场景切换；
@@ -372,21 +373,21 @@ idle
                               └─────────┴─ stop / error → stopping → stopped
 ```
 
-- `frame_start_result::{stopped, ready}` 和
-  `frame_run_result::{stopped, quiescent}`；
-- `start() -> frame_start_result`：只允许从 idle 调用；阻塞完成两侧 runner 的
+- `start_result::{stopped, ready}` 和
+  `run_result::{stopped, quiescent}`；
+- `start() -> start_result`：只允许从 idle 调用；阻塞完成两侧 runner 的
   initialize 后返回 ready。stop 在启动期间到达时清理已完成初始化的 runner 并返回
   stopped，不启动任何帧；initialize 抛出则清理、置 terminal 并传播异常；
-- `run() -> frame_run_result`：只允许在 ready 状态调用；阻塞到 quiescent 或
+- `run() -> run_result`：只允许在 ready 状态调用；阻塞到 quiescent 或
   stopped；
-- `resume() -> frame_run_result`：只允许在 quiescent 状态调用；继续运行并阻塞到
+- `resume() -> run_result`：只允许在 quiescent 状态调用；继续运行并阻塞到
   下一个结果；
 - `request_quiescence()`：任何线程可调用、对已 pending 的请求幂等，不能打断当前
   帧；`quiescence_requested()` 查询当前是否 pending/satisfied；
 - `request_stop()`：任何线程可调用，最终停止，优先级高于 quiescence；
-- `frame_runner` 提供 `run_frame`、`request_stop`、非终止的
+- `runner` 提供 `run_frame`、`request_stop`、非终止的
   `request_quiescence` wake，以及可选的 `initialize` / `shutdown` 生命周期回调；
-- `frame_quiescence_barrier{ wait_for_drain }` 作为 coordinator 构造参数传入。
+- `quiescence_barrier{ wait_for_drain }` 作为 coordinator 构造参数传入。
   它由 engine layer 提供：logic 到达边界后、render 被要求停车前，coordinator 在
   控制线程上调用它；它必须阻塞到调用前已发布的所有 bridge 批次都已应用到
   render 侧。coordinator 不知道 bridge payload 和序号，水位判断留在 bridge 内部。
@@ -455,6 +456,44 @@ bridge 排空后还会再调用 render runner 的 wake，使它从等待中返�
    coordinator 时若状态是 ready 或 quiescent，会停止、执行 shutdown 并 join；
    析构不能在 start/run/resume 正在其他线程执行时发生。
 
+##### 实现拆分
+
+`coordinator` 的公有门面保留与线程部署无关的公共代码：
+
+- 持有两个 `runner`、`quiescence_barrier`、停止/暂停请求标志、
+  operation guard、生命周期状态与 runner 通知门槛；
+- 构造时校验 runner 契约，检查公有状态转换和并发/重入；
+- 拥有 `std::variant<detail::serial_execution, detail::parallel_execution> execution_`，
+  该 variant 在构造时按有效执行方式选择一个 alternative，之后不再变：
+  只有配置为 `parallel` 且存在 render runner 时才使用 `parallel_execution`，其余
+  情况（包括 headless）使用 `serial_execution`；`mode()` 仍报告构造时配置的
+  `execution_mode`，因此 headless 的 parallel 配置会报告 parallel，但走
+  串行实现；
+- 收到停止请求时更新公共 stop 标志、按门槛通知 runner，并由 active execution
+  唤醒其内部等待者；停止状态和对外结果仍由门面统一处理。
+
+两个 mode-specific 实现放在 `frame/detail`：
+
+- `detail::serial_execution`（`detail/serial_execution.hpp/.cpp`）：同线程的
+  render→logic initialize、logic→render 帧循环、barrier 等待、logic→render
+  shutdown，以及 serial 初始化/清理状态；不持有线程或队列同步状态。
+- `detail::parallel_execution`（`detail/parallel_execution.hpp/.cpp`）：专用的
+  render 线程及其初始化握手、ready/quiescent gate、render worker 循环、停靠/
+  唤醒/join、logic→render shutdown 和线程错误传播；串行模式下这些字段和分支
+  不会出现在实现里。
+- 两者共享 `detail::execution_context`，其中以引用形式访问公共层的
+  runner 回调、barrier、stop/quiescence 标志和 coordinator；context 的生命周期
+  比 execution_ alternative 长。detail 实现不维护公共生命周期状态：`run()` /
+  `resume()` 由门面设置 running 并调用 execution；detail 返回 `quiescent` /
+  `stopped` 或抛异常后，门面负责统一状态转换、清理路径和结果返回。start 过程
+  中若收到 stop，在 detail 内完成当前步骤的清理后返回 stopped。异常路径先由
+  门面设置 stop 请求并调用 active execution 的 `abort()`，再传播原始异常。
+
+这个拆分让 serial/parallel 各自拥有完整的状态、等待和清理逻辑，同时保持
+initialize/shutdown 顺序、状态转换、请求门槛和异常规则只有公共层一份。两种
+mode 遵守同一份公共行为规范，并由 `coordinator_test.cpp` 中对应的测试
+场景覆盖。
+
 ##### quiescent 成立的条件
 
 以下条件全部满足后才能由 `run()` 返回 quiescent：
@@ -521,16 +560,16 @@ engine loop：
 
 ##### runner 和 bridge 的配合要求
 
-- `frame_runner::request_quiescence` 已在 API 中与 `request_stop` 分离；若
+- `runner::request_quiescence` 已在 API 中与 `request_stop` 分离；若
   `run_frame()` 会阻塞或 sleep，runner 应通过该回调被唤醒，并在当前帧完成后
   回到 coordinator 的边界，而不是结束线程或释放资源；
 - 并行模式下，render runner 在追平 `S` 期间继续正常运行；coordinator 只有在
   `wait_for_drain` 返回后才设置 render pause 并再次发出 wake，不会在排空之前
   stop render runner；
-- bridge 通过 engine 注入的 `frame_quiescence_barrier::wait_for_drain` 暴露
+- bridge 通过 engine 注入的 `quiescence_barrier::wait_for_drain` 暴露
   “已排空”的可等待条件；applied sequence 水位、队列和所有权仍由 bridge 自己的
   设计决定，尚未实现；
-- `frame_coordinator` 不解释 bridge payload，也不拥有 scene schema。它只调用
+- `coordinator` 不解释 bridge payload，也不拥有 scene schema。它只调用
   engine loop 提供的 barrier 并完成两侧同步。
 
 ### 注册回调
@@ -657,26 +696,126 @@ time domain 不拥有游戏状态，也不决定哪个 scene/world 属于哪个�
   重复限速。headless 或没有 render pacing 的串行循环可以由 logic_pacer 控制；
 - 并行模式中 logic runner 与 render runner 分别在自己的线程上使用
   logic_pacer 和 render_pacer；两者共享物理 time_source 能力但各自维护 deadline；
-- frame_coordinator 本身不进行 pacing。由 engine loop 决定是否启用哪种 pacer
+- coordinator 本身不进行 pacing。由 engine loop 决定是否启用哪种 pacer
   以及由哪一侧控制串行循环。
 
-### bridge_producer（集成内部接口）
+### bridge<Payload>
 
-该类型只由 runtime 与 scene/render bridge 集成层使用，不对普通使用者或 scene/game
-逻辑回调暴露。通用批次载体称为 `frame_batch`。
+`bridge` 是 runtime 提供的通用单向批次通道，与 `coordinator` 并列，不依赖或拥有
+coordinator。它只负责完整不可变 batch 的传输、序号、所有权、同步和取消，不解释
+payload 的语义。只有存在 render runner 时 EngineLoop 才创建 bridge；headless
+配置没有 bridge。EngineLoop 使用与 coordinator 相同的有效执行方式选择实现。
 
-runtime 提供通用单向批次传输：
+公开类型是 `bridge<Payload>`，payload 类型由调用方（通常是 scene/render 集成层）
+决定；bridge 只运输 `std::shared_ptr<const Payload>`：
 
-- 批次有单调序号，代表一个逻辑帧的完整输出；
-- 批次一经提交即为不可变值，之后逻辑线程可以继续使用自己的数据；
-- 串行模式：logic frame 完成后在同一线程立即交给 render frame；
-- 并行模式：进入有界队列，consumer 在 render frame 边界按完整批次消费；队列
-  容量产生显式背压；
-- runtime 只负责批次容器、序号、内存/所有权、同步和传输顺序，不解释 payload 的
-  场景语义。
+```cpp
+template<class Payload>
+class bridge;  // serial/parallel 门面，内部持有 execution variant
 
-render_scene schema、scene delta 和 view 控制命令由 scene 层与 render-core 约定；
-runtime 核心不依赖 render-core 或 scene 类型。
+struct bridge_config {
+  std::size_t max_outstanding_batches = 1;  // 仅 parallel 使用
+};
+```
+
+`bridge` 在构造时根据 `execution_mode` 选择
+`detail::serial_bridge<Payload>` 或 `detail::parallel_bridge<Payload>`，之后不可
+切换。模式的匹配由 EngineLoop 的构造工厂保证；`coordinator` 和 bridge 共用同一个
+有效执行方式。
+
+#### 公共语义
+
+- 一次 `publish()` 提交一个逻辑帧的完整、不可变 batch；一次 publish 不是一条
+  delta 记录，也不是多个逻辑帧的合并。跨帧合批、去重或“只保留最新”由
+  producer/scene 层决定，第一版 bridge 不提供 merge callback；
+- bridge 在发布成功时分配单调序号，从 1 开始；`published_sequence()` 返回最后
+  成功发布的序号，`applied_sequence()` 返回已经完整应用到 render 域的最后一个
+  序号；
+- `outstanding = published - applied`，包含队列中的 batch 和 consumer 已取走
+  但尚未 `mark_applied()` 的 batch；
+- `wait_for_drain()` 等到 `applied == published`。queue 为空不等于已排空；
+- consumer 同一时刻只允许持有一个已 acquire 但未 ack 的 batch；对错误序号
+  ack、重复 acquire、在已有 in-flight batch 时再 acquire 都是 `std::logic_error`；
+- 一个逻辑帧可以没有输出而不发布 batch；序号只统计实际发布的 batch，不要求等于
+  `logic_runtime::frame_index()`；
+- `publish(nullptr)` 抛 `std::invalid_argument`；
+- 第一版的阻塞等待不支持 timeout；停止时通过 `cancel()` 取消。
+
+公开 API 的典型形式为：
+
+```cpp
+std::optional<bridge_sequence> publish(std::shared_ptr<const Payload> payload);
+std::optional<bridge_batch<Payload>> try_acquire();
+std::optional<bridge_batch<Payload>> wait_for_batch();
+void mark_applied(bridge_sequence sequence);
+bool wait_for_drain();
+void cancel() noexcept;
+std::uint64_t published_sequence() const noexcept;
+std::uint64_t applied_sequence() const noexcept;
+bool cancelled() const noexcept;
+```
+
+`bridge_batch<Payload>` 包含 `sequence` 和
+`std::shared_ptr<const Payload> payload`。`publish` / `try_acquire` /
+`wait_for_batch` 在取消后返回空 optional；`wait_for_drain` 返回 `true` 当且仅当
+返回时已经排空，因取消被唤醒而未排空时返回 `false`。serial 的
+`wait_for_batch` 不阻塞，只立即尝试。
+
+#### serial bridge
+
+serial bridge 是同线程的单槽交接，不持有线程、mutex、condition_variable 或队列：
+
+- 最多一个 outstanding batch；
+- `publish()` 不阻塞；已有 pending/in-flight batch 时再次 publish 抛
+  `std::logic_error`；
+- `try_acquire()` 取走 pending batch 并记录唯一 in-flight 序号；
+- `wait_for_batch()` 等价于立即尝试；
+- `mark_applied(seq)` 推进 `applied_sequence` 并结束 in-flight；
+- `wait_for_drain()` 不阻塞，立即返回 `applied == published`；
+- `cancel()` 设置终态并拒绝后续 publish；没有内部等待需要唤醒。
+
+在正确的 coordinator serial 时序中，`serial_execution` 会在同一 iteration 的
+render step 结束后才进入 quiescence barrier，因此 barrier 看到的 serial bridge
+已经排空。
+
+#### parallel bridge
+
+parallel bridge 是有界 SPSC 通道：
+
+- `bridge_config::max_outstanding_batches`（必须大于 0，默认 1）限制
+  `published - applied`；在 `outstanding == capacity` 时 `publish()` 阻塞等待容量；
+- consumer 用 `try_acquire()` 非阻塞取批次，或用 `wait_for_batch()` 阻塞等待；
+- consumer apply 完成并 `mark_applied(seq)` 后才推进 applied；`mark_applied`
+  会唤醒等待容量的 producer，`publish` 会唤醒等待 batch 的 consumer；
+- producer 和 consumer 的等待谓词都包含取消标志；`cancel()` 唤醒所有等待者；
+- `wait_for_drain()` 在控制线程等待 `applied == published`，到达后返回 true；
+  取消抢先发生时返回 false；
+- `outstanding` 计数包含 in-flight batch，因此仅从队列取走不会释放容量；
+- `cancel()` 后发布和 acquire 返回空；queue 中已发布的 payload 不自动消费、
+  不自动销毁，仍由 bridge 持有，随 bridge 析构释放（在调用者控制的线程上）。
+
+#### 取消与 EngineLoop 接线
+
+bridge 提供线程安全、幂等的 `cancel()`。取消不是 drain：它拒绝后续发布、唤醒
+producer / consumer / drain 等待，但不等待队列消费完，也不改变 `applied_sequence`。
+EngineLoop 应在两侧 runner 的 `request_stop` 回调中调用 `bridge.cancel()`；
+`coordinator` 的 `request_quiescence()` 不调用它，quiescent 期间 bridge 保持
+原样，`resume()` 后继续使用。
+
+EngineLoop 构造 `quiescence_barrier` 的 `wait_for_drain` 时直接调用：
+`bridge.wait_for_drain()`。barrier 返回后 coordinator 继续检查自己的 stop 标志，
+因此 stop 与 drain 取消不会混用。bridge 不改变 coordinator 的生命周期状态。
+
+#### 与 scene/render 的边界
+
+- `Payload` 可以是 scene 层生成的 `render_scene_delta_batch`，也可以是更深层
+  集成定义的组合 payload；runtime 不需要知道其字段；
+- scene 层负责从 dirty 状态生成完整 delta 或批量变更，bridge 只运输；
+- render-core 负责把 batch 应用到 render world、发布控制命令、资源上传和
+  present；bridge 不拥有 GPU 资源；
+- `logic_runtime::run_frame()` 目前仍没有自动向 bridge 发布 batch 的接线；
+  runner adapter/EngineLoop 需要在逻辑帧完成、启动下一帧前发布；
+- UI 的 render-thread immediate 路径不通过此 bridge 运输 draw data。
 
 ### Worker tasks
 
@@ -711,7 +850,7 @@ logic_runtime 内部仍会存在模块表、有序回调条目、阶段记录、
 - 主窗口不可见或 surface 不可用时是否暂停某些模块，由应用/策略决定，runtime
   不会把所有逻辑工作自动暂停。
 
-## 7. 线程和 frame_coordinator 模式
+## 7. 线程和 coordinator 模式
 
 - 串行模式：coordinator 在调用线程上依次执行 logic runner 和 render runner；
   没有独立渲染线程，bridge 在 logic frame 结束时立即应用；
@@ -721,9 +860,9 @@ logic_runtime 内部仍会存在模块表、有序回调条目、阶段记录、
   不能隐式阻塞逻辑线程，背压是显式策略；
 - 两种模式使用相同的 logic frame、logic_module 语义、time domain 和批次语义；
   只改变线程部署和同步；
-- frame_coordinator 本身不做 pacing；串行模式应只有一个 pacing 负责人，
+- coordinator 本身不做 pacing；串行模式应只有一个 pacing 负责人，
   并行模式由 logic runner / render runner 各自使用 logic_pacer / render_pacer；
-- frame_coordinator 提供可恢复的 quiescent barrier：逻辑侧完成当前帧并停止发布，
+- coordinator 提供可恢复的 quiescent barrier：逻辑侧完成当前帧并停止发布，
   渲染侧排空到最后一个逻辑批次并完成当前帧，coordinator 才允许 engine loop
   提交 scene transition；quiescent 期间 loading overlay 也短暂停止，commit 后
   `resume()`；
@@ -750,7 +889,7 @@ logic_runtime 内部仍会存在模块表、有序回调条目、阶段记录、
    其他模块，也不能销毁 logic_runtime。
 10. 批次发布是原子的；不能有半个逻辑帧的数据被渲染域观察到。
 11. worker 执行不改变逻辑/渲染的执行域所有权。
-12. frame_coordinator 不依赖 render-core、不拥有具体 runtime，只管理两个 runner
+12. coordinator 不依赖 render-core、不拥有具体 runtime，只管理两个 runner
     的执行、线程和生命周期；engine loop 在 engine 层拥有具体的 logic/render
     runtime 和 coordinator。
 13. `request_stop()` 是不可恢复的最终停止；`request_quiescence()` 是可恢复的
@@ -770,12 +909,14 @@ logic_runtime 内部仍会存在模块表、有序回调条目、阶段记录、
 3. 是否以及如何支持跨模块共享或显式重绑定 time domain；当前私有域模型不支持，
    相关推进去重和生命周期语义尚未设计。
 4. worker 并行、同步点、取消和异常在模块调度中的正式模型。
-5. bridge 通用批次的类型擦除/模板边界、内存模型、背压和关闭语义。
+5. bridge 实际 payload schema（如 render_scene_delta_batch）、scene/render 接线
+   以及 logic_runtime::run_frame() 完成后自动发布 batch 的集成方式；通用
+   `bridge<Payload>` 的模板边界、内存模型、背压和取消语义已实现。
 6. 逻辑帧 stage timing、预算和诊断如何与模块/调度集成。
 7. scene 层如何创建/激活 logic_module、绑定 scene system 回调，以及 scene
    卸载和模块销毁的对应关系。
 8. 渲染侧控制命令（view 创建/配置等）与场景 delta 如何共享桥的排序语义。
-9. engine loop 如何把已实现的 frame_coordinator 生命周期和 quiescent 协议组合进
+9. engine loop 如何把已实现的 coordinator 生命周期和 quiescent 协议组合进
    transition transaction；runner 对象所有权和关闭后的销毁顺序已由协议定义，
    但 engine loop 本身尚未实现。
 10. logic_module 之间是否允许显式依赖，以及跨模块顺序如何校验和优化。
@@ -783,8 +924,8 @@ logic_runtime 内部仍会存在模块表、有序回调条目、阶段记录、
     logic_pacer 是否需要后续自适应。
 12. engine loop 在 quiescent commit 窗口内模块控制、scene 和 render 切换的
     顺序、预校验和部分失败清理语义；不新增 runtime 级 module change set API。
-13. bridge 的 applied-sequence/drain API，以及 engine loop 如何构造
-    frame_quiescence_barrier 并把它接到真实 bridge（bridge API 另行设计）。
+13. engine loop 如何用已实现的 bridge 构造 quiescence_barrier、在 request_stop
+    回调中调用 bridge.cancel()，并完成 coordinator 与 bridge 的接线。
 
 ## 10. 落地顺序
 
@@ -792,14 +933,14 @@ logic_runtime 内部仍会存在模块表、有序回调条目、阶段记录、
    ECS/world 类型。
 2. 实现最小 logic frame loop、time domain、logic_runtime 和 logic_module
    的固定/可变/最终化回调注册入口；通过测试回调和时间语义验证没有内容类型泄漏。
-3. 实现不依赖 render-core 的 frame_coordinator，以及通用 bridge batch 传输；
+3. 实现不依赖 render-core 的 coordinator，以及通用 bridge batch 传输；
    用 fake runner 验证串行/并行、生命周期和错误路径。
-4. 再由 engine loop 组合 frame_coordinator、logic_runtime 和 RenderRuntime。
+4. 再由 engine loop 组合 coordinator、logic_runtime 和 RenderRuntime。
 5. 按 §5 完成 time_domain 归属重构，并与 scene 层一起落地 scene system 回调
    注册、模块创建/激活以及 render_scene delta 的生成。
 6. 根据后续 runtime 调度设计补齐公共 API、并行任务、依赖和诊断。
 
-## 11. 当前实现（2026-12-19 审核）
+## 11. 当前实现（2026-12-20 审核）
 
 已落入 runtime 公有头文件的核心类型：
 
@@ -832,22 +973,38 @@ logic_runtime 内部仍会存在模块表、有序回调条目、阶段记录、
 - `cyberverse::runtime::logic_frame_context` 与 `logic_phase`
   - 提供帧号、模块 id/名称、阶段、模块时间、delta、固定步索引、固定步 delta
     和 alpha。
-- `cyberverse::runtime::frame::frame_coordinator` / `frame_runner`
+- `cyberverse::runtime::frame::coordinator` / `runner`
   - 串行和并行两种执行方式；
-  - `frame_runner` 以回调提供 `run_frame()`、`request_stop()` 和非终止的
+  - `runner` 以回调提供 `run_frame()`、`request_stop()` 和非终止的
     `request_quiescence()`，以及可选的 `initialize()` / `shutdown()` 生命周期
     回调；
+  - 公共门面保留 runner 契约、请求标志、state machine 和结果处理；具体执行由
+    `frame/detail/serial_execution` 与 `frame/detail/parallel_execution` 通过
+    `std::variant<serial_execution, parallel_execution>` 提供，构造时按有效执行
+    方式选择（parallel 且存在 render runner 才选 parallel_execution）；
   - `start()` 从 idle 进入 ready，按 render→logic 顺序在 runner 自己的线程上
     执行 initialize；`run()` 只能从 ready 调用，`resume()` 只能在 quiescent
-    调用，两者返回 `frame_run_result::{stopped, quiescent}`；
+    调用，两者返回 `run_result::{stopped, quiescent}`；
   - 启动失败或启动期间 stop 时清理已经初始化的 runner 并 join，失败的
     initialize 由 runner 自己清理；终态按 logic shutdown → render shutdown 顺序
     调用一次 shutdown，然后 join；
   - `request_quiescence()`、`quiescence_requested()`、`request_stop()` 已实现；
     stop 不自动排空 bridge，quiescent 不调用 shutdown；并行 render 线程跨
     ready/quiescent 保留并在 gate 停住，resume 不重建线程；
-  - `frame_quiescence_barrier::wait_for_drain` 可在 logic 边界后等待 bridge 排空；
+  - `quiescence_barrier::wait_for_drain` 可在 logic 边界后等待 bridge 排空；
   - 不依赖 render-core 或具体 runtime 类型。
+- `cyberverse::runtime::frame::bridge<Payload>` / `bridge_batch<Payload>` / `bridge_config`
+  - `bridge<Payload>` 通过 `std::variant<detail::serial_bridge<Payload>,
+    detail::parallel_bridge<Payload>>` 提供串行/并行两种传输；payload 由调用方
+    模板类型决定；
+  - 批次序号由 bridge 分配，`published_sequence()`、`applied_sequence()`、
+    `wait_for_drain()`、`cancel()`、`try_acquire()`、`wait_for_batch()` 和
+    `mark_applied()` 已实现；一次 publish 是一个完整、不可变 batch 的原子发布；
+  - serial bridge 是同线程单槽交接，不使用锁或线程；parallel bridge 是有界
+    SPSC 队列，容量限制包含 in-flight batch，支持背压和取消唤醒；
+  - 支持同一时刻一个未确认的 in-flight consumer batch；错误 ack/重复 acquire
+    抛 `std::logic_error`；
+  - 第一版不做跨帧合批、不提供等待 timeout。
 - `cyberverse::runtime::frame::logic_pacer`
   - `logic_pacer_config::target_logic_hz`（默认 60，0/负值/非有限值为
     unlimited）；
@@ -858,10 +1015,10 @@ logic_runtime 内部仍会存在模块表、有序回调条目、阶段记录、
 
 此时仍然明确未实现：
 
-- engine loop 对 frame_coordinator 生命周期和 quiescent 协议的实际组合；启动/
-  就绪/shutdown、quiescent 状态机、bridge barrier 钩子和 runner wake 已实现，
-  但还没有真实 bridge 接线；
-- `bridge_producer` / `frame_batch` 批次 transport 及其与 scene/bridge 的接入；
+- engine loop 对 coordinator 生命周期、quiescent 协议和 bridge 的实际组合；
+  coordinator、通用 bridge 和 barrier 钩子已实现，但 engine loop 尚未实现；
+- scene/render 的实际 payload 接线，以及 `logic_runtime::run_frame()` 完成后
+  自动发布 batch 的接线；
 - worker task 的提交、合并与取消集成；
 - frame stats、预算和 stage timing 接入 logic_runtime；
 - context 中的 stop token、事务式错误处理；
@@ -878,10 +1035,11 @@ logic_runtime 内部仍会存在模块表、有序回调条目、阶段记录、
 按当前设计，下列项目是后续实现的最短必要闭环（详细任务见
 `frame-todo.md`）：
 
-1. **frame_coordinator 的 engine loop 接线**：启动/就绪、shutdown 和 quiescent
-   API 已实现；还缺用真实 bridge 构造 `wait_for_drain` 并接入 engine loop 的
-   transition transaction；
-2. **bridge_producer / frame_batch**：通用逻辑帧输出和背压通道；
+1. **coordinator 的 engine loop 接线**：启动/就绪、shutdown、quiescent API 和
+   通用 bridge 已实现；还缺 engine loop 的 transition transaction、bridge event
+   接线，以及 scene/render 的实际 payload；
+2. **bridge 的 scene/render 接入**：用实际 payload 实例化 bridge，在逻辑帧完成
+   后发布、在 render 域应用，并验证渲染侧的脏状态和资源生命周期；
 3. **worker task 集成**：提交、同步点、取消和异常传播；
 4. **frame budget、stats、stop token 和诊断**：让调度可观测、可停止；
 5. 全覆盖这些机制的确定性测试，随后再接 engine loop 的 scene transition

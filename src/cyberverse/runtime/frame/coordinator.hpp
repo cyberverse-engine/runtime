@@ -1,5 +1,5 @@
 /**
- * @file frame_coordinator.hpp
+ * @file coordinator.hpp
  * @brief Generic serial/parallel coordination for two frame runners
  * @version 0.1
  * @date 2026-12-19
@@ -10,18 +10,20 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
-#include <exception>
 #include <functional>
-#include <mutex>
-#include <thread>
+#include <variant>
+
+#include "execution_mode.hpp"
+
+#include "detail/parallel_execution.hpp"
+#include "detail/serial_execution.hpp"
 
 namespace cyberverse {
 namespace runtime {
 namespace frame {
 
 /**
- * @brief Minimal execution contract accepted by frame_coordinator.
+ * @brief Minimal execution contract accepted by coordinator.
  *
  * A runner is any application-owned object capable of advancing one frame and
  * receiving cooperative stop/quiescence notifications. The coordinator does
@@ -30,7 +32,7 @@ namespace frame {
  *
  * run_frame must execute one frame and return true to continue or false when
  * it has finished. request_stop and request_quiescence may be invoked from a
- * frame_coordinator thread other than the runner's own thread and must
+ * coordinator thread other than the runner's own thread and must
  * therefore be safe to call concurrently. They must be idempotent and
  * non-blocking. request_stop asks the runner to finish current work and stop;
  * request_quiescence is only a non-terminal wake-up used before the coordinator
@@ -42,7 +44,7 @@ namespace frame {
  * An empty run_frame denotes an absent runner. A render runner that has any
  * auxiliary callback but no run_frame is invalid.
  */
-struct frame_runner {
+struct runner {
   /** @brief Advance one frame; false requests an orderly stop. */
   std::function<bool()> run_frame;
 
@@ -99,12 +101,12 @@ struct frame_runner {
  * waiting, the barrier must return promptly; the coordinator then takes the
  * stop path. It must not call back into the coordinator.
  */
-struct frame_quiescence_barrier {
+struct quiescence_barrier {
   std::function<void()> wait_for_drain;
 };
 
-/** @brief Outcome of frame_coordinator::start(). */
-enum class frame_start_result {
+/** @brief Outcome of coordinator::start(). */
+enum class start_result {
   /** @brief Stop was requested before startup completed; no runner was left active. */
   stopped,
 
@@ -112,8 +114,8 @@ enum class frame_start_result {
   ready,
 };
 
-/** @brief Why a frame_coordinator run operation returned. */
-enum class frame_run_result {
+/** @brief Why a coordinator run operation returned. */
+enum class run_result {
   /** @brief A runner finished or stop was requested; the coordinator is terminal. */
   stopped,
 
@@ -124,21 +126,18 @@ enum class frame_run_result {
   quiescent,
 };
 
-/** @brief Thread deployment selected for a frame_coordinator instance. */
-enum class frame_execution_mode {
-  /** @brief Run logic then render on the calling thread, one after the other. */
-  serial,
-
-  /** @brief Run logic on the calling thread and render on a dedicated thread. */
-  parallel,
-};
-
 /**
  * @brief Execute two frame runners serially or on separate threads.
  *
  * The coordinator is independent of logic_runtime and render-core: it only
- * invokes frame_runner callbacks. The engine layer owns the concrete runtime
+ * invokes runner callbacks. The engine layer owns the concrete runtime
  * objects and supplies their step/stop closures.
+ *
+ * The public class keeps lifecycle policy, request flags and runner callbacks
+ * shared. Mode-specific execution lives in detail::serial_execution and
+ * detail::parallel_execution, selected once at construction by an internal
+ * std::variant. A parallel configuration without a render runner uses the
+ * serial execution path while mode() still reports the configured mode.
  *
  * Lifecycle: idle -> starting -> ready -> running <-> quiescent; stopped is
  * terminal. start() is required before run().
@@ -195,7 +194,7 @@ enum class frame_execution_mode {
  * coordinator becomes terminal. Exceptions from notification callbacks and
  * shutdown callbacks are swallowed.
  */
-class frame_coordinator final {
+class coordinator final {
 public:
   /**
    * @brief Construct a coordinator around two runner callback sets.
@@ -211,15 +210,15 @@ public:
    *         when a render auxiliary callback (request callbacks, initialize
    *         or shutdown) is supplied without render run_frame.
    */
-  explicit frame_coordinator(frame_runner logic,
-                             frame_runner render = {},
-                             frame_execution_mode mode = frame_execution_mode::serial,
-                             frame_quiescence_barrier barrier = {});
+  explicit coordinator(runner logic,
+                       runner render = {},
+                       execution_mode mode = execution_mode::serial,
+                       quiescence_barrier barrier = {});
 
-  frame_coordinator(const frame_coordinator&) = delete;
-  frame_coordinator& operator=(const frame_coordinator&) = delete;
-  frame_coordinator(frame_coordinator&&) = delete;
-  frame_coordinator& operator=(frame_coordinator&&) = delete;
+  coordinator(const coordinator&) = delete;
+  coordinator& operator=(const coordinator&) = delete;
+  coordinator(coordinator&&) = delete;
+  coordinator& operator=(coordinator&&) = delete;
 
   /**
    * @brief Stop a parked render thread, if any, and release coordinator state.
@@ -229,7 +228,7 @@ public:
    * runs the runner shutdown callbacks in lifecycle order and joins any
    * retained render thread. It must run on the control thread.
    */
-  ~frame_coordinator();
+  ~coordinator();
 
   /**
    * @brief Initialize the runners and enter the ready state.
@@ -251,7 +250,7 @@ public:
    *         state other than idle.
    * @throws any exception from a runner initialize callback.
    */
-  frame_start_result start();
+  start_result start();
 
   /**
    * @brief Drive the selected execution strategy from ready until stop or quiescence.
@@ -260,13 +259,13 @@ public:
    * one side requested stop: in parallel mode the render thread is joined and
    * shutdown callbacks have completed before returning. Returns quiescent after
    * both runners are parked at a frame boundary and
-   * frame_quiescence_barrier::wait_for_drain has completed.
+   * quiescence_barrier::wait_for_drain has completed.
    *
    * @throws std::logic_error if called while not in the ready state.
    * @throws any exception from a runner or the barrier after cooperative stop,
    *         runner shutdown and render-thread join.
    */
-  frame_run_result run();
+  run_result run();
 
   /**
    * @brief Continue from quiescence until the next quiescent/stopped result.
@@ -280,7 +279,7 @@ public:
    * @throws any exception from a runner or the barrier after cooperative stop
    *         and render-thread join.
    */
-  frame_run_result resume();
+  run_result resume();
 
   /**
    * @brief Request quiescence at the next safe frame boundary.
@@ -323,8 +322,13 @@ public:
     return quiescence_requested_.load(std::memory_order_acquire);
   }
 
-  /** @brief Execution mode fixed at construction. */
-  [[nodiscard]] frame_execution_mode mode() const noexcept { return mode_; }
+  /**
+   * @brief Configured execution mode fixed at construction.
+   *
+   * A parallel configuration without a render runner takes the serial
+   * headless implementation path but still reports parallel here.
+   */
+  [[nodiscard]] execution_mode mode() const noexcept { return mode_; }
 
 private:
   enum class lifecycle_state {
@@ -336,81 +340,20 @@ private:
     stopped,
   };
 
-  /** @brief Run serial logic/render iterations on the calling thread. */
-  frame_run_result run_serial();
-
-  /** @brief Run logic on this thread and render on the dedicated thread. */
-  frame_run_result run_parallel();
-
-  /** @brief Dispatch to the selected runner deployment for the current phase. */
-  frame_run_result continue_run();
-
-  /**
-   * @brief Finish the frame boundary after quiescence has been requested.
-   *
-   * Waits for the bridge barrier, then parks the render worker at its next
-   * boundary. Sets the lifecycle state to quiescent when successful. A stop
-   * that arrives while waiting takes the terminal path instead.
-   */
-  frame_run_result enter_quiescence();
-
-  /** @brief Clean up after stop, set stopped state and rethrow a render error if any. */
-  frame_run_result finish_stopped();
-
-  /** @brief Stop, clean up and join after an exception, swallowing cleanup errors. */
-  void stop_after_error() noexcept;
-
-  /** @brief Create the persistent render worker for parallel mode. */
-  void start_render_worker();
-
-  /**
-   * @brief Wait for the render worker's initialize callback to finish.
-   *
-   * Rethrows the initialization exception. Before returning it has marked the
-   * render side initialized only when initialization succeeded.
-   */
-  void wait_for_render_initialization();
-
-  /**
-   * @brief Wait until the render worker is parked or stop was requested.
-   *
-   * @return True when parked; false when a stop request ended the wait.
-   */
-  bool wait_for_render_parked();
-
-  /**
-   * @brief Release the ready/quiescent render gate.
-   *
-   * @return True when the worker left the parked state without a stop request;
-   *         false when stop was requested or no worker exists.
-   */
-  bool release_render_worker();
-
-  /**
-   * @brief Terminal cleanup: stop workers, invoke runner shutdown and join.
-   *
-   * Preconditions: stop_requested_ is set and no frame is executing on the
-   * control thread. The method is best-effort and must not throw.
-   */
-  void shutdown_and_join() noexcept;
-
-  /** @brief Join the persistent render worker if it exists. */
-  void join_render_thread();
-
-  /** @brief Persistent parallel render worker. */
-  void render_worker();
+  /** @brief Transition to terminal, notify runners and abort the active execution. */
+  void terminate_after_failure() noexcept;
 
   /** @brief Logic-side callbacks; run_frame is non-empty. */
-  frame_runner logic_;
+  runner logic_;
 
   /** @brief Render-side callbacks; empty when the coordinator is headless. */
-  frame_runner render_;
-
-  /** @brief Strategy fixed for the lifetime of this object. */
-  frame_execution_mode mode_;
+  runner render_;
 
   /** @brief Optional engine-layer wait for pre-quiescence bridge drain. */
-  frame_quiescence_barrier barrier_;
+  quiescence_barrier barrier_;
+
+  /** @brief Configured deployment mode reported by mode(). */
+  execution_mode mode_;
 
   /** @brief Sticky cooperative terminal stop request shared by both sides. */
   std::atomic<bool> stop_requested_{ false };
@@ -424,41 +367,22 @@ private:
   /** @brief True after start() entered ready; guards runner notifications. */
   std::atomic<bool> runners_ready_{ false };
 
-  /** @brief Set once the bridge has drained and the render worker should park. */
-  std::atomic<bool> render_pause_requested_{ false };
+  /**
+   * @brief References to the shared facade state used by both execution modes.
+   *
+   * Declared before execution_ so the selected alternative can hold a reference
+   * to it for its entire lifetime.
+   */
+  detail::execution_context context_;
 
-  /** @brief Protects render lifecycle flags and the render worker's sleep path. */
-  std::mutex render_mutex_;
-
-  /** @brief Wakes the render worker between initialization, parking and shutdown. */
-  std::condition_variable render_cv_;
-
-  /** @brief True while the render worker is parked at a ready/quiescent boundary. */
-  bool render_parked_ = false;
-
-  /** @brief True after the render runner's initialize callback returned normally. */
-  bool render_initialized_ = false;
-
-  /** @brief True after the render initialize attempt finished (success or failure). */
-  bool render_initialization_finished_ = false;
-
-  /** @brief Exception raised by the render initialize callback, if any. */
-  std::exception_ptr render_initialization_error_;
-
-  /** @brief True after the render frame loop has exited and waits for shutdown. */
-  bool render_frame_loop_exited_ = false;
-
-  /** @brief Set on the control thread after logic shutdown; releases render cleanup. */
-  bool render_shutdown_requested_ = false;
-
-  /** @brief First exception raised by the render worker, rethrown by the control thread. */
-  std::exception_ptr render_error_;
-
-  /** @brief Persistent render worker; created by start() and joined at terminal cleanup. */
-  std::thread render_thread_;
-
-  /** @brief Whether the logic runner's initialize callback returned normally. */
-  bool logic_initialized_ = false;
+  /**
+   * @brief Active serial or parallel execution implementation, fixed in the constructor.
+   *
+   * Selection uses the effective execution path: parallel only when mode is
+   * parallel and a render runner is present; otherwise serial (including
+   * headless). Selected once and never changed for this coordinator.
+   */
+  std::variant<detail::serial_execution, detail::parallel_execution> execution_;
 
   /** @brief Control-thread lifecycle state; not accessed concurrently. */
   lifecycle_state state_ = lifecycle_state::idle;

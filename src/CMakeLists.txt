@@ -33,7 +33,15 @@ set(
   cyberverse/runtime/frame/time_domain.hpp
   cyberverse/runtime/frame/time_domain_tree.hpp
   cyberverse/runtime/frame/detail/time_domain_access.hpp
-  cyberverse/runtime/frame/frame_coordinator.hpp
+  cyberverse/runtime/frame/bridge.hpp
+  cyberverse/runtime/frame/bridge_types.hpp
+  cyberverse/runtime/frame/coordinator.hpp
+  cyberverse/runtime/frame/execution_mode.hpp
+  cyberverse/runtime/frame/detail/parallel_bridge.hpp
+  cyberverse/runtime/frame/detail/serial_bridge.hpp
+  cyberverse/runtime/frame/detail/execution_context.hpp
+  cyberverse/runtime/frame/detail/parallel_execution.hpp
+  cyberverse/runtime/frame/detail/serial_execution.hpp
   cyberverse/runtime/frame/logic_pacer.hpp
   cyberverse/runtime/frame/time_budget.hpp
   cyberverse/runtime/fence.hpp
@@ -49,7 +57,9 @@ set(
 set(
   SOURCE_FILES
   cyberverse/runtime/time_source.cpp
-  cyberverse/runtime/frame/frame_coordinator.cpp
+  cyberverse/runtime/frame/coordinator.cpp
+  cyberverse/runtime/frame/detail/parallel_execution.cpp
+  cyberverse/runtime/frame/detail/serial_execution.cpp
   cyberverse/runtime/frame/logic_pacer.cpp
   cyberverse/runtime/frame/time_domain.cpp
   cyberverse/runtime/frame/time_domain_tree.cpp

@@ -8,15 +8,15 @@ This file provides guidance to coding agents working in this repository.
 `cyberverse::runtime::static_lib`. It owns physical time sources, hierarchical
 logical time domains, fixed-step advancement, render pacing, frame and per-stage
 statistics, fence tokens, the render-thread-aware task queue, the logic execution
-domain (`logic_runtime`, `logic_module`, `logic_frame_context`), and the generic
-`frame::frame_coordinator`.
+domain (`logic_runtime`, `logic_module`, `logic_frame_context`), the generic
+`frame::coordinator`, and `frame::bridge<Payload>`.
 
 It depends on the C++ standard library, `Threads::Threads`, and NVIDIA
 `stdexec` (the `std::execution` implementation). It does not link
 DiligentEngine, `platform/`, render-core, math libraries, or scene types.
 Recording, submission, presentation, and the legacy serial
 `pipeline_executor` live in `render_core::frame`; runtimes are wrapped into
-`frame_runner` callbacks by the engine layer. No renderer type enters runtime's
+`runner` callbacks by the engine layer. No renderer type enters runtime's
 public frame headers.
 
 Public API headers live under `src/cyberverse/runtime/`; `src/cyberverse/runtime.hpp`
@@ -63,7 +63,8 @@ frame::render_pacer                      render pacing and adaptation
 frame::stats                             frame statistics
 frame::stage_timing_group                indexed per-stage timings
 frame::time_budget                       read-only remaining-time view
-frame::frame_coordinator / frame_runner  serial/parallel frame runner coordination
+frame::coordinator / runner  serial/parallel frame runner coordination
+frame::bridge<Payload>        serial/parallel logic-to-render batch transport
 logic_runtime / logic_module / logic_frame_context   logic execution domain
 fence_token / fence_timeline             generic completion tokens
 cooperative_task<Yield, Handler>         cancellable long-running coroutine
@@ -76,7 +77,7 @@ domain. Users register fixed, variable, and finalize callbacks on modules; the
 runtime advances active modules in ascending `(module_order_key, module id)`
 order and never interprets callback captures. `logic_runtime`, `logic_module`,
 and `logic_frame_context` live in `cyberverse::runtime`; frame-level mechanisms
-(including `frame_coordinator`) live in `cyberverse::runtime::frame`.
+(including `coordinator`) live in `cyberverse::runtime::frame`.
 
 Frame-layer types from the earlier design (`frame_loop`, `layer`, `frame_host`,
 `frame_services`, `frame_tick`, `logic_pipeline`, `logic_stage`, `snapshot`)
@@ -284,18 +285,30 @@ have been removed. The execution API bullets below remain current.
   `sleep_until_next_frame(time_source&)`. It is independent of render_pacer
   (separate target, state, deadline), has no adaptive policy, and does not
   compute deltas or control fixed_step_scheduler.
-- `frame::frame_coordinator` / `frame::frame_runner`: generic serial/parallel
+- `frame::coordinator` / `frame::runner`: generic serial/parallel
   coordination of two runner callback sets. Serial calls logic then render on the
   caller; parallel gives render a dedicated thread. It does not own runtimes or
   interpret their content. `start()` performs optional render-then-logic
   initialization on runner threads and returns ready before any frame runs;
   `run()` requires ready; `resume()` requires quiescent. `request_quiescence()`
-  and the optional `frame_quiescence_barrier::wait_for_drain` implement a
+  and the optional `quiescence_barrier::wait_for_drain` implement a
   recoverable safe boundary; the parallel render thread stays parked across
   ready and quiescence. Terminal stop or errors run optional shutdown callbacks
   in logic-then-render order and join the render thread; stop does not drain the
-  bridge. Bridge transport, engine-loop composition, worker task integration,
-  and explicit dependency scheduling are still TODO.
+  bridge. The public facade owns shared lifecycle and request policy;
+  `detail::serial_execution` and `detail::parallel_execution` own the mode-specific
+  loops and synchronization, selected by an internal `std::variant`. A parallel
+  configuration without a render runner uses the serial headless execution path.
+  Engine-loop composition, worker task integration, and explicit dependency
+  scheduling are still TODO.
+- `frame::bridge<Payload>`: template batch transport between logic and render.
+  `bridge_batch<Payload>` carries a bridge-assigned sequence and shared const
+  payload. Serial uses a same-thread single slot without locks; parallel uses a
+  bounded SPSC queue with backpressure. `publish`/`try_acquire`/`wait_for_batch`/
+  `mark_applied`/`wait_for_drain`/`cancel` preserve sequence and applied
+  watermarks; `capacity` includes in-flight batches. The bridge is independent
+  of the coordinator; scene/render payload wiring and engine-loop composition
+  remain TODO.
 - `frame::stage_timing_group`: fixed-size stage list addressed by index. Names
   are registered once at construction; per-frame recording never hashes or
   compares names. `stats` holds non-owning pointers to each pipeline group.
@@ -332,7 +345,7 @@ have been removed. The execution API bullets below remain current.
 ### Logic frame model
 
 `docs/frame-design.md` defines the current design. `logic_runtime`,
-`logic_module`, `logic_frame_context`, and `frame::frame_coordinator` are
+`logic_module`, `logic_frame_context`, and `frame::coordinator` are
 implemented. A logic frame advances the root time domain as a single node, then
 every module-owned time-domain subtree (including inactive modules). It then
 visits active modules in ascending `(module_order_key, module id)` order; each
@@ -353,6 +366,9 @@ pipeline-set concepts. Implementation status is documented in
 ## API semantics
 
 - Concepts use UpperCamelCase; public runtime types use lower_snake_case.
+- Public types inside `cyberverse::runtime::frame` omit a redundant `frame_`
+  prefix: use `frame::coordinator`, `frame::runner`, `frame::execution_mode`,
+  `frame::quiescence_barrier`, `frame::start_result`, and `frame::run_result`.
 - `logic_runtime::run_frame(double)` advances the root time domain as one node,
   then every module-owned time-domain subtree (including inactive modules), and
   then visits active modules in ascending `(module_order_key, module id)` order.
@@ -365,17 +381,17 @@ pipeline-set concepts. Implementation status is documented in
   back.
 - `logic_frame_context` is valid only during its callback; it carries scheduling
   facts, not state. It is not a snapshot.
-- `frame::frame_coordinator` takes `frame_runner::{run_frame, request_stop,
+- `frame::coordinator` takes `runner::{run_frame, request_stop,
   request_quiescence, initialize, shutdown}` and an optional
-  `frame_quiescence_barrier`. `start()` must return ready before `run()`; it
+  `quiescence_barrier`. `start()` must return ready before `run()`; it
   initializes render then logic on their runner threads and leaves no frame
-  executed. `run()`/`resume()` return `frame_run_result::{stopped, quiescent}`.
+  executed. `run()`/`resume()` return `run_result::{stopped, quiescent}`.
   Serial and parallel are implemented; request_stop is sticky, safe across
   threads, and does not drain the bridge; quiescence is recoverable and resumes
   the same parallel render thread. Terminal cleanup invokes shutdown in
   logic-then-render order and joins the render thread. Runner exceptions
   propagate after stopping, shutting down, and joining the other side.
-- `frame::frame_runner::request_stop` must be idempotent, non-blocking, and
+- `frame::runner::request_stop` must be idempotent, non-blocking, and
   safe to call concurrently with that runner's `run_frame`. It and
   request_quiescence are not called before start() returns ready.
   initialize must clean its own partial state when it throws; shutdown callbacks
@@ -423,12 +439,12 @@ duplicate the coroutine body, validation, or error mapping across `async_`,
 The `logic_module` callback boundary is intentionally type-erased
 (`std::function<void(logic_frame_context&)>`): callbacks capture arbitrary
 application types, and runtime must not be templated by them. Do not add more
-type erasure inside the per-step loop. `frame_runner` uses `std::function`
+type erasure inside the per-step loop. `runner` uses `std::function`
 callbacks for the same boundary.
 
 `logic_runtime` and `logic_module` control operations are not synchronized. Run
 them on the logic thread outside `run_frame()`. In-frame changes throw
-`std::logic_error`; `run_frame()` reentrancy also throws. `frame_coordinator`
+`std::logic_error`; `run_frame()` reentrancy also throws. `coordinator`
 owns its parallel render thread; its `request_stop()` and
 `request_quiescence()` are safe from any thread. Runner request callbacks must
 therefore be thread-safe and

@@ -14,27 +14,27 @@
 #include <utility>
 #include <vector>
 
-#include "cyberverse/runtime/frame/frame_coordinator.hpp"
+#include "cyberverse/runtime/frame/coordinator.hpp"
 
-using cyberverse::runtime::frame::frame_coordinator;
-using cyberverse::runtime::frame::frame_execution_mode;
-using cyberverse::runtime::frame::frame_quiescence_barrier;
-using cyberverse::runtime::frame::frame_run_result;
-using cyberverse::runtime::frame::frame_runner;
-using cyberverse::runtime::frame::frame_start_result;
+using cyberverse::runtime::frame::coordinator;
+using cyberverse::runtime::frame::execution_mode;
+using cyberverse::runtime::frame::quiescence_barrier;
+using cyberverse::runtime::frame::run_result;
+using cyberverse::runtime::frame::runner;
+using cyberverse::runtime::frame::start_result;
 
 namespace {
-void start_ready(frame_coordinator& coordinator) { CHECK(coordinator.start() == frame_start_result::ready); }
+void start_ready(coordinator& coordinator) { CHECK(coordinator.start() == start_result::ready); }
 } // namespace
 
-TEST_CASE("frame_coordinator serial mode runs logic then render", "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator serial mode runs logic then render", "[runtime][coordinator]") {
   std::vector<std::string> order;
   int logic_calls = 0;
   int render_calls = 0;
   int logic_stop_calls = 0;
   int render_stop_calls = 0;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++logic_calls;
@@ -46,7 +46,7 @@ TEST_CASE("frame_coordinator serial mode runs logic then render", "[runtime][fra
           ++logic_stop_calls;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++render_calls;
@@ -59,7 +59,7 @@ TEST_CASE("frame_coordinator serial mode runs logic then render", "[runtime][fra
         },
   };
 
-  frame_coordinator coordinator(std::move(logic), std::move(render), frame_execution_mode::serial);
+  coordinator coordinator(std::move(logic), std::move(render), execution_mode::serial);
   start_ready(coordinator);
   coordinator.run();
 
@@ -69,36 +69,36 @@ TEST_CASE("frame_coordinator serial mode runs logic then render", "[runtime][fra
   CHECK(logic_stop_calls == 1);
   CHECK(render_stop_calls == 1);
   CHECK(coordinator.stop_requested());
-  CHECK(coordinator.mode() == frame_execution_mode::serial);
+  CHECK(coordinator.mode() == execution_mode::serial);
 }
 
-TEST_CASE("frame_coordinator rejects invalid runner contracts", "[runtime][frame-coordinator]") {
-  CHECK_THROWS_AS(frame_coordinator(frame_runner{}), std::invalid_argument);
+TEST_CASE("coordinator rejects invalid runner contracts", "[runtime][coordinator]") {
+  CHECK_THROWS_AS(coordinator(runner{}), std::invalid_argument);
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [] {
           return false;
         },
   };
-  frame_runner invalid_render{
+  runner invalid_render{
     .request_stop =
         [] {
         },
   };
-  CHECK_THROWS_AS(frame_coordinator(logic, invalid_render), std::invalid_argument);
+  CHECK_THROWS_AS(coordinator(logic, invalid_render), std::invalid_argument);
 
-  frame_runner invalid_initialize{
+  runner invalid_initialize{
     .initialize =
         [] {
         },
   };
-  CHECK_THROWS_AS(frame_coordinator(logic, invalid_initialize), std::invalid_argument);
+  CHECK_THROWS_AS(coordinator(logic, invalid_initialize), std::invalid_argument);
 }
 
-TEST_CASE("frame_coordinator supports a headless logic-only runner", "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator supports a headless logic-only runner", "[runtime][coordinator]") {
   int calls = 0;
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++calls;
@@ -106,20 +106,19 @@ TEST_CASE("frame_coordinator supports a headless logic-only runner", "[runtime][
         },
   };
 
-  frame_coordinator coordinator(logic, frame_runner{}, frame_execution_mode::serial);
+  coordinator coordinator(logic, runner{}, execution_mode::serial);
   start_ready(coordinator);
   coordinator.run();
   CHECK(calls == 2);
 }
 
-TEST_CASE("frame_coordinator request_stop before start is sticky and skips initialization",
-          "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator request_stop before start is sticky and skips initialization", "[runtime][coordinator]") {
   int calls = 0;
   int initialize_calls = 0;
   int logic_stop_calls = 0;
   int render_stop_calls = 0;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++calls;
@@ -134,7 +133,7 @@ TEST_CASE("frame_coordinator request_stop before start is sticky and skips initi
           ++initialize_calls;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++calls;
@@ -150,11 +149,11 @@ TEST_CASE("frame_coordinator request_stop before start is sticky and skips initi
         },
   };
 
-  frame_coordinator coordinator(std::move(logic), std::move(render), frame_execution_mode::parallel);
+  coordinator coordinator(std::move(logic), std::move(render), execution_mode::parallel);
   coordinator.request_stop();
   coordinator.request_stop();
   CHECK(coordinator.stop_requested());
-  CHECK(coordinator.start() == frame_start_result::stopped);
+  CHECK(coordinator.start() == start_result::stopped);
 
   CHECK(calls == 0);
   CHECK(initialize_calls == 0);
@@ -166,14 +165,14 @@ TEST_CASE("frame_coordinator request_stop before start is sticky and skips initi
   CHECK_THROWS_AS(coordinator.start(), std::logic_error);
 }
 
-TEST_CASE("frame_coordinator parallel mode runs the render runner on another thread", "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator parallel mode runs the render runner on another thread", "[runtime][coordinator]") {
   std::barrier rendezvous{ 2 };
   std::thread::id logic_thread;
   std::thread::id render_thread;
   std::atomic<int> logic_calls = 0;
   std::atomic<int> render_calls = 0;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           logic_thread = std::this_thread::get_id();
@@ -182,7 +181,7 @@ TEST_CASE("frame_coordinator parallel mode runs the render runner on another thr
           return false;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           render_thread = std::this_thread::get_id();
@@ -192,7 +191,7 @@ TEST_CASE("frame_coordinator parallel mode runs the render runner on another thr
         },
   };
 
-  frame_coordinator coordinator(std::move(logic), std::move(render), frame_execution_mode::parallel);
+  coordinator coordinator(std::move(logic), std::move(render), execution_mode::parallel);
   start_ready(coordinator);
   coordinator.run();
 
@@ -202,10 +201,10 @@ TEST_CASE("frame_coordinator parallel mode runs the render runner on another thr
   CHECK(render_thread != logic_thread);
 }
 
-TEST_CASE("frame_coordinator propagates a parallel runner exception after joining", "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator propagates a parallel runner exception after joining", "[runtime][coordinator]") {
   std::atomic<bool> stop_logic{ false };
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           return !stop_logic.load();
@@ -215,7 +214,7 @@ TEST_CASE("frame_coordinator propagates a parallel runner exception after joinin
           stop_logic.store(true);
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame = [] -> bool {
       throw std::runtime_error("render failure");
     },
@@ -224,7 +223,7 @@ TEST_CASE("frame_coordinator propagates a parallel runner exception after joinin
         },
   };
 
-  frame_coordinator coordinator(std::move(logic), std::move(render), frame_execution_mode::parallel);
+  coordinator coordinator(std::move(logic), std::move(render), execution_mode::parallel);
   start_ready(coordinator);
   bool caught = false;
   try {
@@ -238,60 +237,59 @@ TEST_CASE("frame_coordinator propagates a parallel runner exception after joinin
   CHECK(stop_logic.load());
 }
 
-TEST_CASE("frame_coordinator serial quiescence finishes the iteration and resumes", "[runtime][frame-coordinator]") {
-  frame_coordinator* coordinator = nullptr;
+TEST_CASE("coordinator serial quiescence finishes the iteration and resumes", "[runtime][coordinator]") {
+  coordinator* coordinator_ptr = nullptr;
   int logic_calls = 0;
   int render_calls = 0;
   int barrier_calls = 0;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++logic_calls;
           if (logic_calls == 1) {
-            coordinator->request_quiescence();
+            coordinator_ptr->request_quiescence();
             return true;
           }
           // The second logic frame only runs after resume().
           return false;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++render_calls;
           return true;
         },
   };
-  frame_quiescence_barrier barrier{
+  quiescence_barrier barrier{
     .wait_for_drain =
         [&] {
           ++barrier_calls;
         },
   };
 
-  frame_coordinator value(std::move(logic), std::move(render), frame_execution_mode::serial, std::move(barrier));
-  coordinator = &value;
+  coordinator value(std::move(logic), std::move(render), execution_mode::serial, std::move(barrier));
+  coordinator_ptr = &value;
   start_ready(value);
 
-  const auto first = coordinator->run();
-  CHECK(first == frame_run_result::quiescent);
+  const auto first = coordinator_ptr->run();
+  CHECK(first == run_result::quiescent);
   CHECK(logic_calls == 1);
   // The current serial iteration still finishes its render half before parking.
   CHECK(render_calls == 1);
   CHECK(barrier_calls == 1);
-  CHECK(coordinator->quiescence_requested());
-  CHECK_FALSE(coordinator->stop_requested());
+  CHECK(coordinator_ptr->quiescence_requested());
+  CHECK_FALSE(coordinator_ptr->stop_requested());
 
-  const auto second = coordinator->resume();
-  CHECK(second == frame_run_result::stopped);
+  const auto second = coordinator_ptr->resume();
+  CHECK(second == run_result::stopped);
   CHECK(logic_calls == 2);
   CHECK(render_calls == 1);
   CHECK(barrier_calls == 1);
 }
 
-TEST_CASE("frame_coordinator parallel quiescence drains the bridge and reuses the render thread",
-          "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator parallel quiescence drains the bridge and reuses the render thread", "[runtime][coordinator]") {
   std::mutex mutex;
   std::condition_variable cv;
   std::uint64_t published = 0;
@@ -303,10 +301,10 @@ TEST_CASE("frame_coordinator parallel quiescence drains the bridge and reuses th
   std::atomic<int> render_calls{ 0 };
   std::atomic<int> logic_quiescence_wakes{ 0 };
   std::atomic<int> render_quiescence_wakes{ 0 };
-  frame_coordinator* coordinator = nullptr;
+  coordinator* coordinator_ptr = nullptr;
   int barrier_calls = 0;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           const int call = ++logic_calls;
@@ -316,7 +314,7 @@ TEST_CASE("frame_coordinator parallel quiescence drains the bridge and reuses th
               ++published;
             }
             cv.notify_all();
-            coordinator->request_quiescence();
+            coordinator_ptr->request_quiescence();
             return true;
           }
 
@@ -334,7 +332,7 @@ TEST_CASE("frame_coordinator parallel quiescence drains the bridge and reuses th
           ++logic_quiescence_wakes;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           const auto thread_id = std::this_thread::get_id();
@@ -359,7 +357,7 @@ TEST_CASE("frame_coordinator parallel quiescence drains the bridge and reuses th
           ++render_quiescence_wakes;
         },
   };
-  frame_quiescence_barrier barrier{
+  quiescence_barrier barrier{
     .wait_for_drain =
         [&] {
           ++barrier_calls;
@@ -376,15 +374,15 @@ TEST_CASE("frame_coordinator parallel quiescence drains the bridge and reuses th
         },
   };
 
-  frame_coordinator value(std::move(logic), std::move(render), frame_execution_mode::parallel, std::move(barrier));
-  coordinator = &value;
+  coordinator value(std::move(logic), std::move(render), execution_mode::parallel, std::move(barrier));
+  coordinator_ptr = &value;
   start_ready(value);
 
-  const auto first = coordinator->run();
-  CHECK(first == frame_run_result::quiescent);
+  const auto first = coordinator_ptr->run();
+  CHECK(first == run_result::quiescent);
   CHECK(logic_calls.load() == 1);
   CHECK(barrier_calls == 1);
-  CHECK(coordinator->quiescence_requested());
+  CHECK(coordinator_ptr->quiescence_requested());
   CHECK(logic_quiescence_wakes.load() >= 1);
   CHECK(render_quiescence_wakes.load() >= 1);
 
@@ -397,8 +395,8 @@ TEST_CASE("frame_coordinator parallel quiescence drains the bridge and reuses th
   std::this_thread::sleep_for(std::chrono::milliseconds{ 20 });
   CHECK(render_calls.load() == calls_at_boundary);
 
-  const auto second = coordinator->resume();
-  CHECK(second == frame_run_result::stopped);
+  const auto second = coordinator_ptr->resume();
+  CHECK(second == run_result::stopped);
   CHECK(render_calls_after_resume >= 1);
   {
     std::lock_guard lock{ mutex };
@@ -406,18 +404,18 @@ TEST_CASE("frame_coordinator parallel quiescence drains the bridge and reuses th
   }
 }
 
-TEST_CASE("frame_coordinator stop during quiescence wakes the parked render thread", "[runtime][frame-coordinator]") {
-  frame_coordinator* coordinator = nullptr;
+TEST_CASE("coordinator stop during quiescence wakes the parked render thread", "[runtime][coordinator]") {
+  coordinator* coordinator_ptr = nullptr;
   std::atomic<int> logic_calls{ 0 };
   std::atomic<int> render_calls{ 0 };
   std::atomic<int> logic_stop_calls{ 0 };
   std::atomic<int> render_stop_calls{ 0 };
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++logic_calls;
-          coordinator->request_quiescence();
+          coordinator_ptr->request_quiescence();
           return true;
         },
     .request_stop =
@@ -425,7 +423,7 @@ TEST_CASE("frame_coordinator stop during quiescence wakes the parked render thre
           ++logic_stop_calls;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++render_calls;
@@ -437,37 +435,36 @@ TEST_CASE("frame_coordinator stop during quiescence wakes the parked render thre
         },
   };
 
-  frame_coordinator value(std::move(logic), std::move(render), frame_execution_mode::parallel);
-  coordinator = &value;
+  coordinator value(std::move(logic), std::move(render), execution_mode::parallel);
+  coordinator_ptr = &value;
   start_ready(value);
 
-  CHECK(coordinator->run() == frame_run_result::quiescent);
+  CHECK(coordinator_ptr->run() == run_result::quiescent);
   CHECK(logic_calls.load() == 1);
 
-  coordinator->request_stop();
-  CHECK(coordinator->stop_requested());
-  CHECK(coordinator->resume() == frame_run_result::stopped);
+  coordinator_ptr->request_stop();
+  CHECK(coordinator_ptr->stop_requested());
+  CHECK(coordinator_ptr->resume() == run_result::stopped);
 
   CHECK(logic_calls.load() == 1);
   CHECK(logic_stop_calls.load() == 1);
   CHECK(render_stop_calls.load() == 1);
 }
 
-TEST_CASE("frame_coordinator validates quiescence state transitions and render wake contract",
-          "[runtime][frame-coordinator]") {
-  frame_coordinator* coordinator = nullptr;
+TEST_CASE("coordinator validates quiescence state transitions and render wake contract", "[runtime][coordinator]") {
+  coordinator* coordinator_ptr = nullptr;
   std::atomic<int> logic_calls{ 0 };
   std::atomic<int> render_calls{ 0 };
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++logic_calls;
-          coordinator->request_quiescence();
+          coordinator_ptr->request_quiescence();
           return true;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++render_calls;
@@ -475,112 +472,112 @@ TEST_CASE("frame_coordinator validates quiescence state transitions and render w
         },
   };
 
-  frame_coordinator value(std::move(logic), std::move(render), frame_execution_mode::serial);
-  coordinator = &value;
+  coordinator value(std::move(logic), std::move(render), execution_mode::serial);
+  coordinator_ptr = &value;
 
-  CHECK_THROWS_AS(coordinator->resume(), std::logic_error);
-  CHECK_THROWS_AS(coordinator->run(), std::logic_error);
+  CHECK_THROWS_AS(coordinator_ptr->resume(), std::logic_error);
+  CHECK_THROWS_AS(coordinator_ptr->run(), std::logic_error);
   start_ready(value);
-  CHECK(coordinator->run() == frame_run_result::quiescent);
-  CHECK_THROWS_AS(coordinator->run(), std::logic_error);
-  coordinator->request_stop();
-  CHECK(coordinator->resume() == frame_run_result::stopped);
-  CHECK_THROWS_AS(coordinator->resume(), std::logic_error);
+  CHECK(coordinator_ptr->run() == run_result::quiescent);
+  CHECK_THROWS_AS(coordinator_ptr->run(), std::logic_error);
+  coordinator_ptr->request_stop();
+  CHECK(coordinator_ptr->resume() == run_result::stopped);
+  CHECK_THROWS_AS(coordinator_ptr->resume(), std::logic_error);
 
-  frame_runner valid_logic{
+  runner valid_logic{
     .run_frame =
         [] {
           return false;
         },
   };
-  frame_runner no_run{
+  runner no_run{
     .request_quiescence =
         [] {
         },
   };
-  CHECK_THROWS_AS(frame_coordinator(std::move(valid_logic), std::move(no_run)), std::invalid_argument);
+  CHECK_THROWS_AS(coordinator(std::move(valid_logic), std::move(no_run)), std::invalid_argument);
 }
 
-TEST_CASE("frame_coordinator propagates a quiescence barrier failure after stopping the render thread",
-          "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator propagates a quiescence barrier failure after stopping the render thread",
+          "[runtime][coordinator]") {
   std::atomic<int> logic_calls{ 0 };
   std::atomic<int> render_calls{ 0 };
-  frame_coordinator* coordinator = nullptr;
+  coordinator* coordinator_ptr = nullptr;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++logic_calls;
-          coordinator->request_quiescence();
+          coordinator_ptr->request_quiescence();
           return true;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++render_calls;
           return true;
         },
   };
-  frame_quiescence_barrier barrier{
+  quiescence_barrier barrier{
     .wait_for_drain =
         [] {
           throw std::runtime_error("bridge drain failed");
         },
   };
 
-  frame_coordinator value(std::move(logic), std::move(render), frame_execution_mode::parallel, std::move(barrier));
-  coordinator = &value;
+  coordinator value(std::move(logic), std::move(render), execution_mode::parallel, std::move(barrier));
+  coordinator_ptr = &value;
   start_ready(value);
 
   bool caught = false;
   try {
-    coordinator->run();
+    coordinator_ptr->run();
   } catch (const std::runtime_error& error) {
     caught = std::string_view{ error.what() } == "bridge drain failed";
   }
 
   CHECK(caught);
-  CHECK(coordinator->stop_requested());
-  CHECK_THROWS_AS(coordinator->resume(), std::logic_error);
+  CHECK(coordinator_ptr->stop_requested());
+  CHECK_THROWS_AS(coordinator_ptr->resume(), std::logic_error);
   CHECK(logic_calls.load() == 1);
 }
 
-TEST_CASE("frame_coordinator rejects recursive run calls from a callback", "[runtime][frame-coordinator]") {
-  frame_coordinator* coordinator = nullptr;
+TEST_CASE("coordinator rejects recursive run calls from a callback", "[runtime][coordinator]") {
+  coordinator* coordinator_ptr = nullptr;
   std::atomic<int> logic_calls{ 0 };
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++logic_calls;
-          CHECK_THROWS_AS(coordinator->run(), std::logic_error);
-          coordinator->request_quiescence();
+          CHECK_THROWS_AS(coordinator_ptr->run(), std::logic_error);
+          coordinator_ptr->request_quiescence();
           return true;
         },
   };
 
-  frame_coordinator value(std::move(logic), frame_runner{}, frame_execution_mode::serial);
-  coordinator = &value;
+  coordinator value(std::move(logic), runner{}, execution_mode::serial);
+  coordinator_ptr = &value;
   start_ready(value);
 
-  CHECK(coordinator->run() == frame_run_result::quiescent);
+  CHECK(coordinator_ptr->run() == run_result::quiescent);
   CHECK(logic_calls.load() == 1);
-  coordinator->request_stop();
-  CHECK(coordinator->resume() == frame_run_result::stopped);
+  coordinator_ptr->request_stop();
+  CHECK(coordinator_ptr->resume() == run_result::stopped);
   CHECK(logic_calls.load() == 1);
 }
 
-TEST_CASE("frame_coordinator quiescence can be requested from another thread", "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator quiescence can be requested from another thread", "[runtime][coordinator]") {
   std::mutex mutex;
   std::condition_variable cv;
   bool logic_entered = false;
   bool logic_can_return = false;
   std::atomic<int> logic_calls{ 0 };
   std::atomic<int> render_calls{ 0 };
-  frame_coordinator* coordinator = nullptr;
+  coordinator* coordinator_ptr = nullptr;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++logic_calls;
@@ -601,7 +598,7 @@ TEST_CASE("frame_coordinator quiescence can be requested from another thread", "
           cv.notify_all();
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++render_calls;
@@ -609,8 +606,8 @@ TEST_CASE("frame_coordinator quiescence can be requested from another thread", "
         },
   };
 
-  frame_coordinator value(std::move(logic), std::move(render), frame_execution_mode::serial);
-  coordinator = &value;
+  coordinator value(std::move(logic), std::move(render), execution_mode::serial);
+  coordinator_ptr = &value;
   start_ready(value);
 
   std::thread requester([&] {
@@ -620,27 +617,26 @@ TEST_CASE("frame_coordinator quiescence can be requested from another thread", "
         return logic_entered;
       });
     }
-    coordinator->request_quiescence();
+    coordinator_ptr->request_quiescence();
   });
 
-  const auto result = coordinator->run();
+  const auto result = coordinator_ptr->run();
   requester.join();
 
-  CHECK(result == frame_run_result::quiescent);
+  CHECK(result == run_result::quiescent);
   CHECK(logic_calls.load() == 1);
   CHECK(render_calls.load() == 1);
-  CHECK(coordinator->quiescence_requested());
+  CHECK(coordinator_ptr->quiescence_requested());
 
-  coordinator->request_stop();
-  CHECK(coordinator->resume() == frame_run_result::stopped);
+  coordinator_ptr->request_stop();
+  CHECK(coordinator_ptr->resume() == run_result::stopped);
 }
 
-TEST_CASE("frame_coordinator start initializes render then logic and shutdown reverses the order",
-          "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator start initializes render then logic and shutdown reverses the order", "[runtime][coordinator]") {
   std::vector<std::string> events;
   int logic_calls = 0;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++logic_calls;
@@ -656,7 +652,7 @@ TEST_CASE("frame_coordinator start initializes render then logic and shutdown re
           events.emplace_back("logic-shutdown");
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           events.emplace_back("render-frame");
@@ -672,11 +668,11 @@ TEST_CASE("frame_coordinator start initializes render then logic and shutdown re
         },
   };
 
-  frame_coordinator coordinator(std::move(logic), std::move(render), frame_execution_mode::serial);
-  CHECK(coordinator.start() == frame_start_result::ready);
+  coordinator coordinator(std::move(logic), std::move(render), execution_mode::serial);
+  CHECK(coordinator.start() == start_result::ready);
   CHECK(events == std::vector<std::string>{ "render-init", "logic-init" });
 
-  CHECK(coordinator.run() == frame_run_result::stopped);
+  CHECK(coordinator.run() == run_result::stopped);
   CHECK(events == std::vector<std::string>{
                       "render-init",
                       "logic-init",
@@ -688,8 +684,7 @@ TEST_CASE("frame_coordinator start initializes render then logic and shutdown re
                   });
 }
 
-TEST_CASE("frame_coordinator parallel start exposes readiness only after both initialized",
-          "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator parallel start exposes readiness only after both initialized", "[runtime][coordinator]") {
   std::mutex mutex;
   std::vector<std::string> lifecycle_events;
   std::thread::id logic_init_thread;
@@ -699,7 +694,7 @@ TEST_CASE("frame_coordinator parallel start exposes readiness only after both in
   std::atomic<int> logic_calls{ 0 };
   std::atomic<int> render_calls{ 0 };
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++logic_calls;
@@ -718,7 +713,7 @@ TEST_CASE("frame_coordinator parallel start exposes readiness only after both in
           lifecycle_events.emplace_back("logic-shutdown");
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++render_calls;
@@ -739,8 +734,8 @@ TEST_CASE("frame_coordinator parallel start exposes readiness only after both in
   };
 
   const auto caller_thread = std::this_thread::get_id();
-  frame_coordinator coordinator(std::move(logic), std::move(render), frame_execution_mode::parallel);
-  CHECK(coordinator.start() == frame_start_result::ready);
+  coordinator coordinator(std::move(logic), std::move(render), execution_mode::parallel);
+  CHECK(coordinator.start() == start_result::ready);
 
   {
     std::lock_guard lock{ mutex };
@@ -751,7 +746,7 @@ TEST_CASE("frame_coordinator parallel start exposes readiness only after both in
   CHECK(logic_calls.load() == 0);
   CHECK(render_calls.load() == 0);
 
-  CHECK(coordinator.run() == frame_run_result::stopped);
+  CHECK(coordinator.run() == run_result::stopped);
   CHECK(logic_calls.load() == 1);
   {
     std::lock_guard lock{ mutex };
@@ -762,8 +757,7 @@ TEST_CASE("frame_coordinator parallel start exposes readiness only after both in
   }
 }
 
-TEST_CASE("frame_coordinator startup failure after render init invokes render shutdown only",
-          "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator startup failure after render init invokes render shutdown only", "[runtime][coordinator]") {
   std::atomic<int> logic_init_calls{ 0 };
   std::atomic<int> logic_shutdown_calls{ 0 };
   std::atomic<int> render_shutdown_calls{ 0 };
@@ -771,7 +765,7 @@ TEST_CASE("frame_coordinator startup failure after render init invokes render sh
   std::atomic<int> render_calls{ 0 };
   bool threw = false;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++logic_calls;
@@ -787,7 +781,7 @@ TEST_CASE("frame_coordinator startup failure after render init invokes render sh
           ++logic_shutdown_calls;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++render_calls;
@@ -799,7 +793,7 @@ TEST_CASE("frame_coordinator startup failure after render init invokes render sh
         },
   };
 
-  frame_coordinator coordinator(std::move(logic), std::move(render), frame_execution_mode::parallel);
+  coordinator coordinator(std::move(logic), std::move(render), execution_mode::parallel);
   try {
     coordinator.start();
   } catch (const std::runtime_error& error) {
@@ -815,14 +809,13 @@ TEST_CASE("frame_coordinator startup failure after render init invokes render sh
   CHECK_THROWS_AS(coordinator.start(), std::logic_error);
 }
 
-TEST_CASE("frame_coordinator render initialize failure skips logic initialization and shutdown",
-          "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator render initialize failure skips logic initialization and shutdown", "[runtime][coordinator]") {
   std::atomic<int> logic_init_calls{ 0 };
   std::atomic<int> shutdown_calls{ 0 };
   std::atomic<int> frame_calls{ 0 };
   bool threw = false;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++frame_calls;
@@ -837,7 +830,7 @@ TEST_CASE("frame_coordinator render initialize failure skips logic initializatio
           ++shutdown_calls;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++frame_calls;
@@ -853,7 +846,7 @@ TEST_CASE("frame_coordinator render initialize failure skips logic initializatio
         },
   };
 
-  frame_coordinator coordinator(std::move(logic), std::move(render), frame_execution_mode::parallel);
+  coordinator coordinator(std::move(logic), std::move(render), execution_mode::parallel);
   try {
     coordinator.start();
   } catch (const std::runtime_error& error) {
@@ -866,13 +859,13 @@ TEST_CASE("frame_coordinator render initialize failure skips logic initializatio
   CHECK(frame_calls.load() == 0);
 }
 
-TEST_CASE("frame_coordinator stop during startup returns stopped and shuts down initialized runners",
-          "[runtime][frame-coordinator]") {
-  frame_coordinator* coordinator = nullptr;
+TEST_CASE("coordinator stop during startup returns stopped and shuts down initialized runners",
+          "[runtime][coordinator]") {
+  coordinator* coordinator_ptr = nullptr;
   std::vector<std::string> events;
   std::atomic<int> frame_calls{ 0 };
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++frame_calls;
@@ -881,14 +874,14 @@ TEST_CASE("frame_coordinator stop during startup returns stopped and shuts down 
     .initialize =
         [&] {
           events.emplace_back("logic-init");
-          coordinator->request_stop();
+          coordinator_ptr->request_stop();
         },
     .shutdown =
         [&] {
           events.emplace_back("logic-shutdown");
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++frame_calls;
@@ -904,24 +897,24 @@ TEST_CASE("frame_coordinator stop during startup returns stopped and shuts down 
         },
   };
 
-  frame_coordinator value(std::move(logic), std::move(render), frame_execution_mode::serial);
-  coordinator = &value;
+  coordinator value(std::move(logic), std::move(render), execution_mode::serial);
+  coordinator_ptr = &value;
 
-  CHECK(value.start() == frame_start_result::stopped);
+  CHECK(value.start() == start_result::stopped);
   CHECK(frame_calls.load() == 0);
   CHECK(events == std::vector<std::string>{ "render-init", "logic-init", "logic-shutdown", "render-shutdown" });
   CHECK_THROWS_AS(value.run(), std::logic_error);
 }
 
-TEST_CASE("frame_coordinator quiescence does not invoke shutdown callbacks", "[runtime][frame-coordinator]") {
-  frame_coordinator* coordinator = nullptr;
+TEST_CASE("coordinator quiescence does not invoke shutdown callbacks", "[runtime][coordinator]") {
+  coordinator* coordinator_ptr = nullptr;
   std::atomic<int> logic_shutdown_calls{ 0 };
   std::atomic<int> render_shutdown_calls{ 0 };
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
-          coordinator->request_quiescence();
+          coordinator_ptr->request_quiescence();
           return true;
         },
     .shutdown =
@@ -929,7 +922,7 @@ TEST_CASE("frame_coordinator quiescence does not invoke shutdown callbacks", "[r
           ++logic_shutdown_calls;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [] {
           return true;
@@ -940,25 +933,25 @@ TEST_CASE("frame_coordinator quiescence does not invoke shutdown callbacks", "[r
         },
   };
 
-  frame_coordinator value(std::move(logic), std::move(render), frame_execution_mode::serial);
-  coordinator = &value;
-  CHECK(value.start() == frame_start_result::ready);
-  CHECK(value.run() == frame_run_result::quiescent);
+  coordinator value(std::move(logic), std::move(render), execution_mode::serial);
+  coordinator_ptr = &value;
+  CHECK(value.start() == start_result::ready);
+  CHECK(value.run() == run_result::quiescent);
   CHECK(logic_shutdown_calls.load() == 0);
   CHECK(render_shutdown_calls.load() == 0);
 
   value.request_stop();
-  CHECK(value.resume() == frame_run_result::stopped);
+  CHECK(value.resume() == run_result::stopped);
   CHECK(logic_shutdown_calls.load() == 1);
   CHECK(render_shutdown_calls.load() == 1);
 }
 
-TEST_CASE("frame_coordinator destructor from ready shuts down initialized runners", "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator destructor from ready shuts down initialized runners", "[runtime][coordinator]") {
   int logic_shutdown_calls = 0;
   int render_shutdown_calls = 0;
   int frame_calls = 0;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++frame_calls;
@@ -969,7 +962,7 @@ TEST_CASE("frame_coordinator destructor from ready shuts down initialized runner
           ++logic_shutdown_calls;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++frame_calls;
@@ -982,8 +975,8 @@ TEST_CASE("frame_coordinator destructor from ready shuts down initialized runner
   };
 
   {
-    frame_coordinator coordinator(std::move(logic), std::move(render), frame_execution_mode::serial);
-    CHECK(coordinator.start() == frame_start_result::ready);
+    coordinator coordinator(std::move(logic), std::move(render), execution_mode::serial);
+    CHECK(coordinator.start() == start_result::ready);
     CHECK(frame_calls == 0);
   }
 
@@ -992,7 +985,7 @@ TEST_CASE("frame_coordinator destructor from ready shuts down initialized runner
   CHECK(frame_calls == 0);
 }
 
-TEST_CASE("frame_coordinator stop after ready cleans up without starting a frame", "[runtime][frame-coordinator]") {
+TEST_CASE("coordinator stop after ready cleans up without starting a frame", "[runtime][coordinator]") {
   int logic_frames = 0;
   int render_frames = 0;
   int logic_stop_calls = 0;
@@ -1000,7 +993,7 @@ TEST_CASE("frame_coordinator stop after ready cleans up without starting a frame
   int logic_shutdown_calls = 0;
   int render_shutdown_calls = 0;
 
-  frame_runner logic{
+  runner logic{
     .run_frame =
         [&] {
           ++logic_frames;
@@ -1015,7 +1008,7 @@ TEST_CASE("frame_coordinator stop after ready cleans up without starting a frame
           ++logic_shutdown_calls;
         },
   };
-  frame_runner render{
+  runner render{
     .run_frame =
         [&] {
           ++render_frames;
@@ -1031,17 +1024,35 @@ TEST_CASE("frame_coordinator stop after ready cleans up without starting a frame
         },
   };
 
-  frame_coordinator coordinator(std::move(logic), std::move(render), frame_execution_mode::parallel);
-  CHECK(coordinator.start() == frame_start_result::ready);
+  coordinator coordinator(std::move(logic), std::move(render), execution_mode::parallel);
+  CHECK(coordinator.start() == start_result::ready);
 
   coordinator.request_stop();
   CHECK(logic_stop_calls == 1);
   CHECK(render_stop_calls == 1);
-  CHECK(coordinator.run() == frame_run_result::stopped);
+  CHECK(coordinator.run() == run_result::stopped);
 
   CHECK(logic_frames == 0);
   CHECK(render_frames == 0);
   CHECK(logic_shutdown_calls == 1);
   CHECK(render_shutdown_calls == 1);
   CHECK_THROWS_AS(coordinator.run(), std::logic_error);
+}
+
+TEST_CASE("coordinator parallel configuration without render uses the serial path", "[runtime][coordinator]") {
+  int logic_calls = 0;
+
+  runner logic{
+    .run_frame =
+        [&] {
+          ++logic_calls;
+          return logic_calls < 3;
+        },
+  };
+
+  coordinator coordinator(std::move(logic), runner{}, execution_mode::parallel);
+  CHECK(coordinator.mode() == execution_mode::parallel);
+  CHECK(coordinator.start() == start_result::ready);
+  CHECK(coordinator.run() == run_result::stopped);
+  CHECK(logic_calls == 3);
 }

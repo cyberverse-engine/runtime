@@ -183,8 +183,9 @@ void logic_runtime::run_frame(double frame_delta) {
     }
   }
 
-  // TODO(logic-bridge): publish the completed frame's generic batch through a
-  // bridge_producer once the transport contract is implemented.
+  // TODO(logic-bridge): publish the completed frame's generic batch through the
+  // engine-owned bridge<Payload> once the runner adapter is wired. The bridge
+  // transport itself is available in frame/bridge.hpp.
   ++frame_index_;
 }
 
